@@ -3,12 +3,53 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+// Exercise the property policy without changing the Mac's input device.
+static UInt32 mockValues[2]={0,1};
+static int writes;
+static bool refuseWrite;
+static OSStatus mockRead(AudioUnit u,AudioUnitPropertyID id,AudioUnitScope scope,
+                         AudioUnitElement bus,void *data,UInt32 *size) {
+    assert(scope==kAudioUnitScope_Global && *size==sizeof(UInt32));
+    if (bus) return kAudioUnitErr_InvalidElement;
+    *(UInt32 *)data=mockValues[id==kAUVoiceIOProperty_VoiceProcessingEnableAGC];
+    return noErr;
+}
+static OSStatus mockWrite(AudioUnit u,AudioUnitPropertyID id,AudioUnitScope scope,
+                          AudioUnitElement bus,const void *data,UInt32 size) {
+    assert(scope==kAudioUnitScope_Global && bus==0 && size==sizeof(UInt32));
+    if (refuseWrite) return kAudioUnitErr_InvalidProperty;
+    writes++;
+    mockValues[id==kAUVoiceIOProperty_VoiceProcessingEnableAGC]=*(const UInt32 *)data;
+    return noErr;
+}
+#define AudioUnitGetProperty mockRead
+#define AudioUnitSetProperty mockWrite
+#include "Processing.h"
+#undef AudioUnitGetProperty
+#undef AudioUnitSetProperty
+static void testProperties(void) {
+    VoiceProcessing p={0};
+    AudioUnitPropertyID bp=kAUVoiceIOProperty_BypassVoiceProcessing;
+    AudioUnitPropertyID agc=kAUVoiceIOProperty_VoiceProcessingEnableAGC;
+    assert(!voiceOverride(NULL,bp,&p.bypass,0) && writes==0);
+    assert(!voiceOverride(NULL,agc,&p.agc,1) && mockValues[1]==0 && !mockValues[0]);
+    assert(!voiceOverride(NULL,bp,&p.bypass,2) && mockValues[0] && !mockValues[1]);
+    refuseWrite=true;
+    assert(voiceOverride(NULL,bp,&p.bypass,0) && p.bypass.overridden);
+    refuseWrite=false;
+    assert(!voiceOverride(NULL,bp,&p.bypass,0) && !mockValues[0]);
+    assert(!voiceOverride(NULL,agc,&p.agc,0) && mockValues[1]);
+    assert(writes==4);
+    puts("Voice processing override, failure and restore OK");
+}
+
 static void start(VoiceChain *c, VoiceOptions options) {
     voicePublish(options);
     voiceReset(c,voiceSnapshot());
 }
 
 int main(void) {
+    testProperties();
     VoiceChain *c = calloc(1,sizeof(*c));
     VoiceFormat f = {1,4,false};
     float x[480], y[480];
@@ -105,6 +146,31 @@ int main(void) {
         printf("%d st -> %d Hz\n",semitones,peak);
         assert(abs(peak-(int)round(220*exp2(semitones/12.)))<=12);
     }
+    start(c,(VoiceOptions){.monitor=true,.monitorGain=1,.programGain=1});
+    for (int i=0;i<VoiceStageCount;i++) voiceTakePeak(i);
+    atomic_store(&voiceUnderruns,0);
+    atomic_store(&voiceMissingFrames,0);
+    for (int i=0;i<480;i++) x[i]=.25f;
+    voiceInput(c,f,&a,240,true);
+    for(int i=0;i<VoiceStageCount;i++) {
+        assert(fabsf(voiceTakePeak(i)-.25f)<.0001f);
+        assert(voiceTakePeak(i)==0);
+    }
+    voiceOutput(c,f,&b,480,NULL,true);
+    assert(voiceUnderruns==1 && voiceMissingFrames==240);
+    AudioUnitRenderActionFlags silent=kAudioUnitRenderAction_OutputIsSilence;
+    voiceOutput(c,f,&b,480,&silent,true);
+    assert(voiceUnderruns==2 && voiceMissingFrames==720);
+    voiceOutput(c,f,&b,480,NULL,false);
+    voicePublish((VoiceOptions){0});
+    voiceOutput(c,f,&b,480,NULL,true);
+    assert(voiceUnderruns==2 && voiceMissingFrames==720);
+    start(c,(VoiceOptions){.gate=true});
+    for(int i=0;i<480;i++) x[i]=.002f;
+    voiceInput(c,f,&a,480,false);
+    assert(voiceTakePeak(VoiceMic)>.0019f && voiceTakePeak(VoiceClean)>.0019f);
+    assert(voiceTakePeak(VoiceKoe)==0);
+    puts("3 meter taps, gate and monitor underruns OK");
     voiceDisposeChain(c);
     free(c);
     puts("Voice chain OK");

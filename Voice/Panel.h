@@ -27,6 +27,11 @@ static VoiceOptions voiceReadOptions(void) {
     UIView *_card;
     UIScrollView *_scroll;
     UILabel *_status;
+    UIScrollView *_diagnostics;
+    UISegmentedControl *_tabs, *_bypass, *_agc;
+    UIProgressView *_meters[3];
+    UILabel *_readings[3], *_shortages, *_actual;
+    unsigned _ticks, _baseCount, _baseFrames, _idleTicks;
     LCVoiceDial *_pitch, *_formant;
     UISwitch *_shift, *_shape, *_gate, *_reduce, *_loop;
     UISlider *_program, *_monitor;
@@ -77,6 +82,99 @@ static VoiceOptions voiceReadOptions(void) {
     [slider addTarget:self action:@selector(changed:) forControlEvents:UIControlEventValueChanged];
     [_scroll addSubview:slider];
     return slider;
+}
+- (UILabel *)diagnosticLabel:(NSString *)text y:(CGFloat)y {
+    UILabel *label=[self label:text frame:CGRectMake(16,y,268,22) size:14];
+    [_diagnostics addSubview:label];
+    return label;
+}
+- (UISegmentedControl *)choice:(NSString *)key title:(NSString *)title y:(CGFloat)y {
+    [self diagnosticLabel:title y:y];
+    UISegmentedControl *control=[[UISegmentedControl alloc] initWithItems:@[@"アプリ設定",@"OFF",@"ON"]];
+    control.frame=CGRectMake(16,y+24,268,32);
+    control.accessibilityLabel=title;
+    NSInteger mode=[voicePrefs integerForKey:key];
+    control.selectedSegmentIndex=(mode>=0 && mode<=2) ? mode : 0;
+    [control addTarget:self action:@selector(processingChanged) forControlEvents:UIControlEventValueChanged];
+    [_diagnostics addSubview:control];
+    return control;
+}
+- (void)processingChanged {
+    [voicePrefs setInteger:_bypass.selectedSegmentIndex forKey:@"VoiceBypassMode"];
+    [voicePrefs setInteger:_agc.selectedSegmentIndex forKey:@"VoiceAGCMode"];
+    voicePreferences((unsigned)_bypass.selectedSegmentIndex,(unsigned)_agc.selectedSegmentIndex);
+    _actual.text=voiceProcessingStatus();
+}
+- (void)resetShortages {
+    _baseCount=atomic_load(&voiceUnderruns);
+    _baseFrames=atomic_load(&voiceMissingFrames);
+    _shortages.text=@"不足 0 回  ·  0 ms";
+}
+- (void)selectPage {
+    _scroll.hidden=_tabs.selectedSegmentIndex!=0;
+    _diagnostics.hidden=!_scroll.hidden;
+    _ticks=0;
+    for (int i=0;i<VoiceStageCount;i++) voiceTakePeak(i);
+    [self updateMeters];
+}
+- (void)updateMeters {
+    if (_diagnostics.hidden) return;
+    for (int i=0;i<VoiceStageCount;i++) {
+        float peak=voiceTakePeak(i);
+        float db=20*log10f(fmaxf(peak,1e-6f));
+        _meters[i].progress=fmaxf(0,1+db/72);
+        _readings[i].text=peak>0 ? [NSString stringWithFormat:@"%.1f",db] : @"−∞";
+    }
+    unsigned count=atomic_load(&voiceUnderruns)-_baseCount;
+    unsigned frames=atomic_load(&voiceMissingFrames)-_baseFrames;
+    _shortages.text=[NSString stringWithFormat:@"不足 %u 回  ·  %.1f ms",count,frames/48.0];
+    if (!(_ticks++%10)) _actual.text=voiceProcessingStatus();
+}
+- (void)buildDiagnostics {
+    _tabs=[[UISegmentedControl alloc] initWithItems:@[@"音声調整",@"診断"]];
+    _tabs.frame=CGRectMake(14,57,272,32);
+    _tabs.selectedSegmentIndex=0;
+    [_tabs addTarget:self action:@selector(selectPage) forControlEvents:UIControlEventValueChanged];
+    [_card addSubview:_tabs];
+    _diagnostics=[[UIScrollView alloc] initWithFrame:CGRectZero];
+    _diagnostics.contentSize=CGSizeMake(300,426);
+    _diagnostics.contentInsetAdjustmentBehavior=UIScrollViewContentInsetAdjustmentNever;
+    _diagnostics.hidden=YES;
+    [_card addSubview:_diagnostics];
+    [self diagnosticLabel:@"ピーク音量  ·  dBFS" y:4].textColor=UIColor.secondaryLabelColor;
+    NSArray *names=@[@"入力",@"軽減後",@"Koe後"];
+    NSArray *colors=@[UIColor.systemBlueColor,UIColor.systemTealColor,UIColor.systemPurpleColor];
+    for (int i=0;i<VoiceStageCount;i++) {
+        CGFloat y=31+i*30;
+        UILabel *name=[self diagnosticLabel:names[i] y:y];
+        name.frame=CGRectMake(16,y,57,22);
+        _meters[i]=[[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault];
+        _meters[i].frame=CGRectMake(75,y+9,151,4);
+        _meters[i].progressTintColor=colors[i];
+        _meters[i].isAccessibilityElement=NO;
+        [_diagnostics addSubview:_meters[i]];
+        _readings[i]=[self diagnosticLabel:@"−∞" y:y];
+        _readings[i].font=[UIFont monospacedDigitSystemFontOfSize:13 weight:UIFontWeightMedium];
+        _readings[i].frame=CGRectMake(229,y,55,22);
+        _readings[i].textAlignment=NSTextAlignmentRight;
+    }
+    [self diagnosticLabel:@"ループバックのバッファ" y:126].textColor=UIColor.secondaryLabelColor;
+    _shortages=[self diagnosticLabel:@"" y:149];
+    _shortages.frame=CGRectMake(16,149,191,22);
+    UIButton *reset=[UIButton buttonWithType:UIButtonTypeSystem];
+    reset.frame=CGRectMake(205,136,86,44);
+    [reset setTitle:@"リセット" forState:UIControlStateNormal];
+    [reset addTarget:self action:@selector(resetShortages) forControlEvents:UIControlEventTouchUpInside];
+    [_diagnostics addSubview:reset];
+    _bypass=[self choice:@"VoiceBypassMode" title:@"iOS音声処理のバイパス" y:188];
+    _agc=[self choice:@"VoiceAGCMode" title:@"自動ゲイン調整（AGC）" y:253];
+    _actual=[self diagnosticLabel:@"" y:318];
+    _actual.textColor=UIColor.systemTealColor;
+    UILabel *help=[self diagnosticLabel:@"バイパス中はAGCとエコー除去も停止します。イヤホン推奨。マイクモードは「標準」でお試しください。" y:346];
+    help.frame=CGRectMake(16,345,268,68);
+    help.numberOfLines=3;
+    help.font=[UIFont systemFontOfSize:12];
+    help.textColor=UIColor.secondaryLabelColor;
 }
 - (instancetype)initWithFrame:(CGRect)frame {
     if (!(self=[super initWithFrame:frame])) return nil;
@@ -146,6 +244,7 @@ static VoiceOptions voiceReadOptions(void) {
     _monitorText=[self label:@"" frame:CGRectMake(18,355,264,24) size:14];
     _program=[self level:@"VoiceProgramDB" title:@"アプリ音量" y:313 monitor:NO];
     _monitor=[self level:@"VoiceMonitorDB" title:@"自分の声" y:379 monitor:YES];
+    [self buildDiagnostics];
     [self refresh];
     return self;
 }
@@ -188,7 +287,10 @@ static VoiceOptions voiceReadOptions(void) {
 }
 - (void)tick {
     unsigned current=atomic_load(&voicePackets);
-    BOOL active=current!=_last;
+    [self updateMeters];
+    if (current!=_last) _idleTicks=0;
+    else if (_idleTicks<5) _idleTicks++;
+    BOOL active=_idleTicks<5;
     _last=current;
     _status.textColor=active ? UIColor.systemTealColor : UIColor.systemOrangeColor;
     if (!active) _status.text=@"入力未検出 · 元の声が届く可能性あり";
@@ -205,9 +307,11 @@ static VoiceOptions voiceReadOptions(void) {
     _timer=nil;
     if (_card.hidden) [self save];
     else {
+        _idleTicks=5;
         _last=atomic_load(&voicePackets);
+        [self selectPage];
         [self tick];
-        _timer=[NSTimer timerWithTimeInterval:.5 target:self selector:@selector(timerFired:) userInfo:nil repeats:YES];
+        _timer=[NSTimer timerWithTimeInterval:.1 target:self selector:@selector(timerFired:) userInfo:nil repeats:YES];
         [NSRunLoop.mainRunLoop addTimer:_timer forMode:NSRunLoopCommonModes];
     }
     [self setNeedsLayout];
@@ -231,9 +335,9 @@ static VoiceOptions voiceReadOptions(void) {
 - (void)layoutSubviews {
     [super layoutSubviews];
     CGRect area=[self area];
-    CGFloat w=MAX(1,MIN(300,area.size.width)), h=MAX(80,MIN(498,area.size.height));
+    CGFloat w=MAX(1,MIN(300,area.size.width)), h=MAX(80,MIN(534,area.size.height));
     _card.frame=CGRectMake(area.origin.x+(area.size.width-w)*_anchor.x,area.origin.y+(area.size.height-h)*_anchor.y,w,h);
-    _scroll.frame=CGRectMake(0,64,w,h-64);
+    _scroll.frame=_diagnostics.frame=CGRectMake(0,98,w,MAX(1,h-98));
     _bubble.frame=CGRectMake(area.origin.x+(area.size.width-48)*_anchor.x,area.origin.y+(area.size.height-48)*_anchor.y,48,48);
 }
 @end

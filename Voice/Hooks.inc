@@ -1,6 +1,7 @@
 // Included by the host bootstrap so litehook excludes our own AudioToolbox calls.
 #import <AVFoundation/AVFoundation.h>
 #include "Chain.h"
+#include "Processing.h"
 
 typedef struct VoiceCallback {
     AURenderCallbackStruct original;
@@ -13,11 +14,61 @@ typedef struct VoiceUnit {
     VoiceFormat input, output;
     VoiceCallback *callbacks;
     VoiceChain chain;
+    VoiceProcessing processing;
 } VoiceUnit;
 
 static VoiceUnit voiceUnits[4];
 
 static _Atomic bool voiceHeadphones;
+// Only the control thread and UI touch the property registry. Deregister
+// before disposing a unit. Render callbacks never acquire this lock.
+static NSObject *voicePropertyLock;
+static unsigned voiceBypassChoice, voiceAGCChoice;
+
+static void voiceApplyProcessing(VoiceUnit *v) {
+    VoiceProcessing *p=&v->processing;
+    if (!p->active || !p->supported) return;
+    AudioUnit u=atomic_load(&v->unit);
+    voiceOverride(u,kAUVoiceIOProperty_BypassVoiceProcessing,&p->bypass,voiceBypassChoice);
+    voiceOverride(u,kAUVoiceIOProperty_VoiceProcessingEnableAGC,&p->agc,voiceAGCChoice);
+}
+
+static void voicePreferences(unsigned bypass, unsigned agc) {
+    @synchronized(voicePropertyLock) {
+        voiceBypassChoice=bypass<=2 ? bypass : 0;
+        voiceAGCChoice=agc<=2 ? agc : 0;
+        for (unsigned i=0;i<4;i++) voiceApplyProcessing(&voiceUnits[i]);
+    }
+}
+
+static NSString *voicePropertyText(AudioUnit u, AudioUnitPropertyID property,
+                                   VoiceOverride state, unsigned choice, BOOL *on) {
+    UInt32 value=0,bus=0;
+    OSStatus error=voiceReadProperty(u,property,&value,&bus);
+    if (error) return [NSString stringWithFormat:@"取得不可 (%d)",(int)error];
+    if (on) *on=value!=0;
+    BOOL mismatch=choice ? (value!=(choice==2)) : state.overridden;
+    return [NSString stringWithFormat:@"%@%@",value ? @"ON" : @"OFF",mismatch ? @" (未反映)" : @""];
+}
+
+static NSString *voiceProcessingStatus(void) {
+    @synchronized(voicePropertyLock) {
+        BOOL remote=NO;
+        for (unsigned i=0;i<4;i++) {
+            VoiceUnit *v=&voiceUnits[i];
+            VoiceProcessing p=v->processing;
+            if (!p.active) continue;
+            if (!p.supported) { remote=YES; continue; }
+            AudioUnit u=atomic_load(&v->unit);
+            BOOL bypassed=NO;
+            NSString *bp=voicePropertyText(u,kAUVoiceIOProperty_BypassVoiceProcessing,p.bypass,voiceBypassChoice,&bypassed);
+            NSString *agc=bypassed ? @"対象外" :
+                voicePropertyText(u,kAUVoiceIOProperty_VoiceProcessingEnableAGC,p.agc,voiceAGCChoice,NULL);
+            return [NSString stringWithFormat:@"バイパス %@   /   AGC %@",bp,agc];
+        }
+        return remote ? @"RemoteIO · iOS処理の切替対象外" : @"対応するマイク入力を待機中";
+    }
+}
 #import "Panel.h"
 static char voiceBundle[PATH_MAX];
 
@@ -85,25 +136,41 @@ static OSStatus voiceStart(AudioUnit unit) {
         v->input = (status || enabled) ? voiceStream(unit, kAudioUnitScope_Output, 1) : (VoiceFormat){0};
         v->output = voiceStream(unit, kAudioUnitScope_Input, 0);
         if (v->input.channels) {
+            AudioComponentDescription desc={0};
+            AudioComponentGetDescription(AudioComponentInstanceGetComponent(unit),&desc);
+            @synchronized(voicePropertyLock) {
+                v->processing.supported=desc.componentSubType==kAudioUnitSubType_VoiceProcessingIO;
+                v->processing.active=true;
+                voiceApplyProcessing(v);
+            }
             voiceReset(&v->chain,voiceSnapshot());
             voiceRoute();
         } else voiceDisposeChain(&v->chain);
         atomic_store(&v->running, true);
     }
     OSStatus result = AudioOutputUnitStart(unit);
-    if (result && v) atomic_store(&v->running, false);
+    if (result && v) {
+        @synchronized(voicePropertyLock) { v->processing.active=false; }
+        atomic_store(&v->running,false);
+    }
     return result;
 }
 
 static OSStatus voiceStop(AudioUnit unit) {
     OSStatus result = AudioOutputUnitStop(unit);
     VoiceUnit *v = voiceFind(unit);
-    if (!result && v) atomic_store(&v->running, false);
+    if (!result && v) {
+        @synchronized(voicePropertyLock) { v->processing.active=false; }
+        atomic_store(&v->running,false);
+    }
     return result;
 }
 
 static OSStatus voiceDispose(AudioComponentInstance unit) {
     VoiceUnit *v = voiceFind(unit);
+    if (v) {
+        @synchronized(voicePropertyLock) { v->processing=(VoiceProcessing){0}; }
+    }
     OSStatus result = AudioComponentInstanceDispose(unit);
     if (!result && v) {
         atomic_store(&v->running, false);
@@ -167,6 +234,9 @@ static void voiceInstall(NSUserDefaults *prefs, NSBundle *guest) {
     NSString *path = [guest.bundlePath stringByAppendingString:@"/"];
     if (!path || strlcpy(voiceBundle,voicePath(path.fileSystemRepresentation),sizeof(voiceBundle)) >= sizeof(voiceBundle)) return;
     voicePrefs=prefs;
+    voicePropertyLock=[NSObject new];
+    voicePreferences((unsigned)[prefs integerForKey:@"VoiceBypassMode"],
+                     (unsigned)[prefs integerForKey:@"VoiceAGCMode"]);
     voicePublish(voiceReadOptions());
     voiceObserveWindows();
     [NSNotificationCenter.defaultCenter addObserverForName:AVAudioSessionRouteChangeNotification

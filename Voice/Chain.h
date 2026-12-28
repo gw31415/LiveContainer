@@ -41,6 +41,22 @@ static VoiceOptions voiceSnapshot(void) {
     };
 }
 
+// Peak magnitudes only. The panel consumes each interval with atomic exchange.
+// All units in the guest contribute, with no locks or allocations on render.
+enum { VoiceMic, VoiceClean, VoiceKoe, VoiceStageCount };
+static _Atomic unsigned voicePeaks[VoiceStageCount];
+static _Atomic unsigned voiceUnderruns, voiceMissingFrames;
+static inline void voicePeak(unsigned stage, float amplitude) {
+    unsigned peak=(unsigned)(fminf(1,amplitude)*16777216.f);
+    unsigned prev=atomic_load_explicit(&voicePeaks[stage],memory_order_relaxed);
+    while (peak>prev && !atomic_compare_exchange_weak_explicit(
+        &voicePeaks[stage],&prev,peak,memory_order_relaxed,memory_order_relaxed)) {}
+}
+
+static float voiceTakePeak(unsigned stage) {
+    return atomic_exchange_explicit(&voicePeaks[stage],0,memory_order_relaxed)/16777216.f;
+}
+
 enum { VoiceCapacity = 8192 };
 typedef struct {
     // Capture and playback never mutate the same smoothing state.
@@ -89,7 +105,7 @@ static float voiceClip(float x) {
 // Keep both paths warm. Align the dry denoiser path with AudioRouter's
 // 128-frame latency so a switch never splices unrelated points in time.
 static void voiceProcess(VoiceChain *c, float *x, unsigned n, VoiceOptions o) {
-    float clean[64];
+    float clean[64], cleanPeak=0;
     bool ok = c->noise && specbleach_denoiser_process(c->noise,n,x,clean);
     if (!ok && (o.reduce || c->reduction)) c->failed=true;
     for (unsigned i=0;i<n;i++) {
@@ -98,11 +114,13 @@ static void voiceProcess(VoiceChain *c, float *x, unsigned n, VoiceOptions o) {
         c->cursor=(c->cursor+1)%128;
         c->reduction=voiceApproach(c->reduction,o.reduce,1.f/480);
         float sample=ok ? dry+(clean[i]-dry)*c->reduction : dry;
+        cleanPeak=fmaxf(cleanPeak,fabsf(sample));
         c->envelope=fmaxf(fabsf(sample),c->envelope*.9996f);
         float target=!o.gate || c->envelope>=.003981f;
         c->gain+=(target-c->gain)*(target ? .02f : .001f);
         c->dsp.scratch[i]=sample*c->gain;
     }
+    voicePeak(VoiceClean,cleanPeak);
     // About 8 ms time constant, independent of the host's callback size.
     float alpha=-expm1f(-(float)n/384.f);
     c->pitch+=(o.pitch-c->pitch)*alpha;
@@ -164,6 +182,7 @@ static void voiceInput(VoiceChain *c, VoiceFormat f, AudioBufferList *a, unsigne
     unsigned head = atomic_load_explicit(&c->head, memory_order_relaxed);
     unsigned room = VoiceCapacity - (head - atomic_load_explicit(&c->tail, memory_order_acquire));
     bool queue = listen && voiceSnapshot().monitor && room >= n;
+    float inputPeak=0, outputPeak=0;
     for (unsigned pos = 0; pos < n;) {
         VoiceOptions o=voiceSnapshot();
         bool effect=c->wet || o.gate || o.reduce || o.pitch || o.formant || c->failed;
@@ -173,15 +192,19 @@ static void voiceInput(VoiceChain *c, VoiceFormat f, AudioBufferList *a, unsigne
             x[i] = 0;
             for (unsigned j = 0; j < f.channels; ++j)
                 x[i] += voiceRead(voiceSample(f,a,pos+i,j), f.bytes) / f.channels;
+            inputPeak=fmaxf(inputPeak,fabsf(x[i]));
         }
         voiceProcess(c, x, count, o);
         for (unsigned i = 0; i < count; ++i) {
+            outputPeak=fmaxf(outputPeak,fabsf(x[i]));
             if (effect) for (unsigned j = 0; j < f.channels; ++j)
                 voiceWrite(voiceSample(f,a,pos+i,j), f.bytes, x[i]);
             if (queue) c->samples[head++ % VoiceCapacity] = voiceClip(x[i]);
         }
         pos += count;
     }
+    voicePeak(VoiceMic,inputPeak);
+    voicePeak(VoiceKoe,outputPeak);
     if (queue) atomic_store_explicit(&c->head, head, memory_order_release);
 }
 
@@ -196,6 +219,13 @@ static void voiceOutput(VoiceChain *c, VoiceFormat f, AudioBufferList *a, unsign
         c->program=1;
         atomic_store_explicit(&c->tail, head, memory_order_release);
         return;
+    }
+    // Count missing monitor data even if the guest output buffer is silent.
+    // One event per short playback request, including startup starvation.
+    unsigned available=head-tail;
+    if (o.monitor && available<n) {
+        atomic_fetch_add_explicit(&voiceUnderruns,1,memory_order_relaxed);
+        atomic_fetch_add_explicit(&voiceMissingFrames,n-available,memory_order_relaxed);
     }
     if (head - tail > n + 1024) tail = head - n;
     bool silent = flags && (*flags & kAudioUnitRenderAction_OutputIsSilence);
