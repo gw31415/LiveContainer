@@ -140,7 +140,7 @@ static VoiceOptions voiceReadOptions(void) {
         _meters[i].progress=fmaxf(0,1+db/72);
         _readings[i].text=peak>0 ? [NSString stringWithFormat:@"%.1f",db] : @"−∞";
     }
-    _power.text=[NSString stringWithFormat:@"RMS 入力 %.1f  /  Koe後 %.1f dBFS",voiceDB(voiceMicRMS),voiceDB(voiceOutRMS)];
+    _power.text=_idleTicks>=5 ? @"RMS  入力待ち" : [NSString stringWithFormat:@"RMS 入力 %.1f  /  Koe後 %.1f dBFS",voiceDB(voiceMicRMS),voiceDB(voiceOutRMS)];
     _gainInfo.text=[NSString stringWithFormat:@"入力ゲイン  %+.1f dB",_input.value];
     AVAudioSession *session=AVAudioSession.sharedInstance;
     _hardware.enabled=session.inputGainSettable;

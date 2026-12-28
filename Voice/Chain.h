@@ -72,7 +72,7 @@ typedef struct {
     float envelope, gain;
     bool failed;
     // One input producer and one playout consumer per duplex unit.
-    _Atomic unsigned head, tail;
+    _Atomic unsigned head, tail, captureFrames;
     float samples[VoiceCapacity];
 } VoiceChain;
 
@@ -188,7 +188,9 @@ static void voiceInput(VoiceChain *c, VoiceFormat f, AudioBufferList *a, unsigne
     for (unsigned pos = 0; pos < n;) {
         VoiceOptions o=voiceSnapshot();
         float targetGain=atomic_load_explicit(&voiceInputGain,memory_order_relaxed);
-        bool effect=targetGain!=1 || c->inputGain!=1 || c->wet || o.gate || o.reduce || o.pitch || o.formant || c->failed;
+        bool trim=targetGain!=1 || c->inputGain!=1;
+        bool effect=c->wet || o.gate || o.reduce || o.pitch || o.formant || c->failed;
+        bool stereoTrim=trim && !effect && f.channels==2;
         float x[64];
         unsigned count = n - pos > 64 ? 64 : n - pos;
         for (unsigned i = 0; i < count; ++i) {
@@ -199,12 +201,17 @@ static void voiceInput(VoiceChain *c, VoiceFormat f, AudioBufferList *a, unsigne
             inPower+=x[i]*x[i];
             c->inputGain=voiceApproach(c->inputGain,targetGain,1.f/480);
             x[i]*=c->inputGain;
+            // The monitor is mono, but a trim-only guest capture stays stereo.
+            if (stereoTrim) for (unsigned j=0;j<2;j++) {
+                void *p=voiceSample(f,a,pos+i,j);
+                voiceWrite(p,f.bytes,voiceRead(p,f.bytes)*c->inputGain);
+            }
         }
         voiceProcess(c, x, count, o);
         for (unsigned i = 0; i < count; ++i) {
             outPower+=x[i]*x[i];
             outputPeak=fmaxf(outputPeak,fabsf(x[i]));
-            if (effect) for (unsigned j = 0; j < f.channels; ++j)
+            if (effect || c->failed || (trim && !stereoTrim)) for (unsigned j = 0; j < f.channels; ++j)
                 voiceWrite(voiceSample(f,a,pos+i,j), f.bytes, x[i]);
             if (queue) c->samples[head++ % VoiceCapacity] = voiceClip(x[i]);
         }
@@ -216,7 +223,10 @@ static void voiceInput(VoiceChain *c, VoiceFormat f, AudioBufferList *a, unsigne
     }
     voicePeak(VoiceMic,inputPeak);
     voicePeak(VoiceKoe,outputPeak);
-    if (queue) atomic_store_explicit(&c->head, head, memory_order_release);
+    if (queue) {
+        atomic_store_explicit(&c->captureFrames,n,memory_order_relaxed);
+        atomic_store_explicit(&c->head, head, memory_order_release);
+    }
 }
 
 static void voiceOutput(VoiceChain *c, VoiceFormat f, AudioBufferList *a, unsigned n,
@@ -238,7 +248,11 @@ static void voiceOutput(VoiceChain *c, VoiceFormat f, AudioBufferList *a, unsign
         atomic_fetch_add_explicit(&voiceUnderruns,1,memory_order_relaxed);
         atomic_fetch_add_explicit(&voiceMissingFrames,n-available,memory_order_relaxed);
     }
-    if (head - tail > n + 1024) tail = head - n;
+    // One capture burst may span multiple playback callbacks. Only trim
+    // stale backlog beyond that burst, preserving the newest complete input.
+    unsigned burst=atomic_load_explicit(&c->captureFrames,memory_order_relaxed);
+    unsigned slack=burst>1024 ? burst : 1024;
+    if (available>n+slack) tail=head-(burst>n ? burst : n);
     bool silent = flags && (*flags & kAudioUnitRenderAction_OutputIsSilence);
     if (silent && tail == head && o.monitor) return;
     for (unsigned i = 0; i < n; ++i) {

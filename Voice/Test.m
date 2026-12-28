@@ -182,6 +182,33 @@ int main(void) {
     voiceInput(c,f,&a,480,false);
     assert(x[0]>.0625f && x[0]<.063f && fabsf(x[479]-.125f)<.0001f);
     voiceDisposeChain(c);
+    // Gain alone must preserve channels, even with opposite polarity.
+    atomic_store(&voiceInputGain,.5f);
+    start(c,(VoiceOptions){0});
+    samples[0]=16000; samples[1]=-16000;
+    voiceInput(c,(VoiceFormat){2,2,false},&pair,1,false);
+    printf("trim stereo: %d %d\n",samples[0],samples[1]);
+    bool stereoOK=samples[0]==8000 && samples[1]==-8000;
+    atomic_store(&voiceInputGain,1);
+    // A large input callback can feed several smaller playback callbacks.
+    start(c,(VoiceOptions){.monitor=true,.monitorGain=1,.programGain=1});
+    float burst[1920];
+    AudioBufferList input={1,{{1,sizeof(burst),burst}}};
+    for (int i=0;i<1920;i++) burst[i]=(i+1)/2048.f;
+    atomic_store(&voiceMissingFrames,0);
+    bool ordered=true;
+    for (int k=0;k<6;k++) {
+        voiceInput(c,f,&input,1920,true);
+        for (int j=0;j<4;j++) {
+            memset(y,0,sizeof(y));
+            voiceOutput(c,f,&b,480,NULL,true);
+            if (memcmp(y,burst+j*480,sizeof(y))) ordered=false;
+        }
+    }
+    printf("1920 -> 4 x 480: ordered=%d missing=%u\n",ordered,atomic_load(&voiceMissingFrames));
+    fflush(stdout);
+    assert(stereoOK && ordered && !voiceMissingFrames);
+    voiceDisposeChain(c);
     free(c);
     puts("Voice chain OK");
 }
