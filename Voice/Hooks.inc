@@ -69,6 +69,7 @@ static NSString *voiceProcessingStatus(void) {
         return remote ? @"RemoteIO · iOS処理の切替対象外" : @"対応するマイク入力を待機中";
     }
 }
+#import "Session.h"
 #import "Panel.h"
 static char voiceBundle[PATH_MAX];
 
@@ -238,6 +239,7 @@ static void voiceInstall(NSUserDefaults *prefs, NSBundle *guest) {
     voicePreferences((unsigned)[prefs integerForKey:@"VoiceBypassMode"],
                      (unsigned)[prefs integerForKey:@"VoiceAGCMode"]);
     voicePublish(voiceReadOptions());
+    lcInstallSession(prefs);
     voiceObserveWindows();
     [NSNotificationCenter.defaultCenter addObserverForName:AVAudioSessionRouteChangeNotification
         object:nil queue:nil usingBlock:^(NSNotification *note){ voiceRoute(); }];

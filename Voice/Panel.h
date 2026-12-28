@@ -27,7 +27,11 @@ static VoiceOptions voiceReadOptions(void) {
     UIView *_card;
     UIScrollView *_scroll;
     UILabel *_status;
-    UIScrollView *_diagnostics;
+    UIScrollView *_diagnostics, *_sessionPage;
+    UIButton *_destination, *_source;
+    NSInteger _selectedMode, _matchMode;
+    UISwitch *_quality;
+    UILabel *_sessionDetails;
     UISegmentedControl *_tabs, *_bypass, *_agc;
     UIProgressView *_meters[3];
     UILabel *_readings[3], *_shortages, *_actual;
@@ -112,12 +116,14 @@ static VoiceOptions voiceReadOptions(void) {
 }
 - (void)selectPage {
     _scroll.hidden=_tabs.selectedSegmentIndex!=0;
-    _diagnostics.hidden=!_scroll.hidden;
+    _diagnostics.hidden=_tabs.selectedSegmentIndex!=1;
+    _sessionPage.hidden=_tabs.selectedSegmentIndex!=2;
     _ticks=0;
     for (int i=0;i<VoiceStageCount;i++) voiceTakePeak(i);
     [self updateMeters];
 }
 - (void)updateMeters {
+    if (!_sessionPage.hidden && !(_ticks++%10)) _sessionDetails.text=lcSessionDetails();
     if (_diagnostics.hidden) return;
     for (int i=0;i<VoiceStageCount;i++) {
         float peak=voiceTakePeak(i);
@@ -130,8 +136,101 @@ static VoiceOptions voiceReadOptions(void) {
     _shortages.text=[NSString stringWithFormat:@"不足 %u 回  ·  %.1f ms",count,frames/48.0];
     if (!(_ticks++%10)) _actual.text=voiceProcessingStatus();
 }
+- (void)refreshModeMenus {
+    for (int index=0;index<2;index++) {
+        BOOL source=index==0;
+        UIButton *button=source ? _source : _destination;
+        NSArray *names=source ?
+            @[@"すべて",@"Default",@"VoiceChat",@"VideoChat",@"Measurement",@"VideoRecording",@"GameChat"] :
+            @[@"アプリ設定",@"Default",@"VoiceChat",@"VideoChat",@"Measurement",@"VideoRecording"];
+        NSInteger selected=source ? _matchMode : _selectedMode;
+        NSMutableArray *items=[NSMutableArray array];
+        __weak LCVoicePanel *weakSelf=self;
+        for (NSInteger i=0;i<(NSInteger)names.count;i++) {
+            UIAction *item=[UIAction actionWithTitle:names[i] image:nil identifier:nil handler:^(UIAction *action){
+                LCVoicePanel *panel=weakSelf;
+                if (!panel) return;
+                if (source) panel->_matchMode=i;
+                else panel->_selectedMode=i;
+                [panel sessionChanged:nil];
+            }];
+            item.state=i==selected ? UIMenuElementStateOn : UIMenuElementStateOff;
+            [items addObject:item];
+        }
+        [button setTitle:names[selected] forState:UIControlStateNormal];
+        button.menu=[UIMenu menuWithTitle:@"" children:items];
+        button.accessibilityValue=names[selected];
+    }
+}
+- (UIButton *)modeMenu:(NSString *)name y:(CGFloat)y {
+    UILabel *label=[self diagnosticLabel:name y:y+10];
+    label.frame=CGRectMake(16,y+10,92,22);
+    [_sessionPage addSubview:label];
+    UIButton *button=[UIButton buttonWithType:UIButtonTypeSystem];
+    button.frame=CGRectMake(107,y,177,44);
+    button.showsMenuAsPrimaryAction=YES;
+    button.accessibilityLabel=name;
+    button.tintColor=UIColor.systemTealColor;
+    button.contentHorizontalAlignment=UIControlContentHorizontalAlignmentRight;
+    [button setImage:[UIImage systemImageNamed:@"chevron.up.chevron.down"] forState:UIControlStateNormal];
+    button.semanticContentAttribute=UISemanticContentAttributeForceRightToLeft;
+    [_sessionPage addSubview:button];
+    return button;
+}
+- (void)sessionChanged:(UIControl *)sender {
+    if (sender==_quality && _quality.on) _selectedMode=LCVoiceDefault;
+    if (_selectedMode!=LCVoiceDefault) _quality.on=NO;
+    [voicePrefs setInteger:_selectedMode forKey:@"VoiceSessionMode"];
+    [voicePrefs setInteger:_matchMode forKey:@"VoiceSessionMatch"];
+    [voicePrefs setBool:_quality.on forKey:@"VoiceBluetoothHQ"];
+    lcSelectMode(_selectedMode,_matchMode,_quality.on);
+    [self refreshModeMenus];
+    lcApplySession();
+    _sessionDetails.text=lcSessionDetails();
+}
+- (void)buildSessionPage {
+    _sessionPage=[[UIScrollView alloc] initWithFrame:CGRectZero];
+    _sessionPage.hidden=YES;
+    _sessionPage.contentInsetAdjustmentBehavior=UIScrollViewContentInsetAdjustmentNever;
+    _sessionPage.contentSize=CGSizeMake(300,466);
+    [_card addSubview:_sessionPage];
+    _source=[self modeMenu:@"対象モード" y:0];
+    _destination=[self modeMenu:@"差し替え先" y:44];
+    _selectedMode=[voicePrefs integerForKey:@"VoiceSessionMode"];
+    _matchMode=[voicePrefs integerForKey:@"VoiceSessionMatch"];
+    if (_selectedMode<0 || _selectedMode>LCVideoRecording) _selectedMode=0;
+    if (_matchMode<0 || _matchMode>LCGameChat) _matchMode=0;
+    [self refreshModeMenus];
+    UILabel *name=[self diagnosticLabel:@"Bluetooth 高音質録音" y:84];
+    name.frame=CGRectMake(16,101,204,22);
+    [_sessionPage addSubview:name];
+    _quality=[[UISwitch alloc] initWithFrame:CGRectMake(230,96,51,31)];
+    _quality.accessibilityLabel=name.text;
+    _quality.enabled=lcCanRequestHQ();
+    _quality.on=_quality.enabled && _selectedMode==LCVoiceDefault && [voicePrefs boolForKey:@"VoiceBluetoothHQ"];
+    _quality.onTintColor=UIColor.systemTealColor;
+    [_quality addTarget:self action:@selector(sessionChanged:) forControlEvents:UIControlEventValueChanged];
+    [_sessionPage addSubview:_quality];
+    UILabel *help=[self diagnosticLabel:_quality.enabled ?
+        @"高音質をオンにするとDefaultに切り替わります。通話中の変更で音が途切れたり、入力遅延が増えたりすることがあります。" :
+        @"Bluetooth高音質録音はiOS 26以降で使用できます。" y:115];
+    help.frame=CGRectMake(16,132,268,65);
+    help.numberOfLines=4;
+    help.font=[UIFont systemFontOfSize:12];
+    help.textColor=UIColor.secondaryLabelColor;
+    [_sessionPage addSubview:help];
+    UILabel *heading=[self diagnosticLabel:@"現在の接続  ·  iOSの報告値" y:203];
+    heading.textColor=UIColor.systemTealColor;
+    [_sessionPage addSubview:heading];
+    _sessionDetails=[self diagnosticLabel:@"" y:209];
+    _sessionDetails.frame=CGRectMake(16,226,268,222);
+    _sessionDetails.font=[UIFont monospacedDigitSystemFontOfSize:13 weight:UIFontWeightRegular];
+    _sessionDetails.numberOfLines=0;
+    _sessionDetails.adjustsFontSizeToFitWidth=NO;
+    [_sessionPage addSubview:_sessionDetails];
+}
 - (void)buildDiagnostics {
-    _tabs=[[UISegmentedControl alloc] initWithItems:@[@"音声調整",@"診断"]];
+    _tabs=[[UISegmentedControl alloc] initWithItems:@[@"音声調整",@"診断",@"接続"]];
     _tabs.frame=CGRectMake(14,57,272,32);
     _tabs.selectedSegmentIndex=0;
     [_tabs addTarget:self action:@selector(selectPage) forControlEvents:UIControlEventValueChanged];
@@ -245,6 +344,7 @@ static VoiceOptions voiceReadOptions(void) {
     _program=[self level:@"VoiceProgramDB" title:@"アプリ音量" y:313 monitor:NO];
     _monitor=[self level:@"VoiceMonitorDB" title:@"自分の声" y:379 monitor:YES];
     [self buildDiagnostics];
+    [self buildSessionPage];
     [self refresh];
     return self;
 }
@@ -337,7 +437,7 @@ static VoiceOptions voiceReadOptions(void) {
     CGRect area=[self area];
     CGFloat w=MAX(1,MIN(300,area.size.width)), h=MAX(80,MIN(534,area.size.height));
     _card.frame=CGRectMake(area.origin.x+(area.size.width-w)*_anchor.x,area.origin.y+(area.size.height-h)*_anchor.y,w,h);
-    _scroll.frame=_diagnostics.frame=CGRectMake(0,98,w,MAX(1,h-98));
+    _scroll.frame=_diagnostics.frame=_sessionPage.frame=CGRectMake(0,98,w,MAX(1,h-98));
     _bubble.frame=CGRectMake(area.origin.x+(area.size.width-48)*_anchor.x,area.origin.y+(area.size.height-48)*_anchor.y,48,48);
 }
 @end

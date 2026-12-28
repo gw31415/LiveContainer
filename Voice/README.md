@@ -51,3 +51,31 @@ iOSの音声処理とAGCは初期状態ではゲストの設定を使います�
 VoiceProcessingIOのプロパティを読み戻し、指定と違う場合は未反映と表示します。
 RemoteIOでは切り替えられません。声を分離・ワイドスペクトルはバイパスより優先されるため、
 比較時にはコントロールセンターのマイクモードを標準にしてください。
+
+## Bluetoothと通話モード
+
+設定 → AudioRouter または通話中の波形 → 接続で「対象モード」と「差し替え先」を選びます。
+初期状態ではアプリ設定を維持します。通常起動のゲスト共通で、PlayAndRecordの指定だけが対象です。
+たとえば対象をVoiceChat、差し替え先をMeasurementにすると、VideoChatはそのままです。
+対象を「すべて」にするとPlayAndRecordの全モードに適用されます。
+GameChatはGameKit専用なので差し替え元だけに表示します。
+アプリがAVAudioSessionを設定し直すたびに条件を確認します。
+「アプリ設定」に戻すと最後に記録したゲストのモードとオプションを再適用します。
+
+iOS 26以降でBluetooth高音質録音をオンにすると差し替え先がDefaultになります。
+Default以外を選ぶと高音質要求はオフになります。機器非対応時はHFPを許可し、
+iOSが差し替えを拒否したときはアプリの元の呼び出しを試します。
+「接続」には選択中の入出力、アプリが指定したモード、実モード、現在の入力での対応状況と有効状態、
+AVAudioSessionのサンプルレート、I/Oバッファ長、入出力遅延を表示します。
+遅延はiOSの報告値で、通信を含む総遅延ではありません。
+通話中の変更は音切れや経路変更を伴います。高音質録音は遅延が大きくなる場合があります。
+システムの暗黙のモード変更は対象外で、VoiceProcessingIOのバイパスは別の設定です。
+音声変換の対象は従来どおり48 kHzの対応Audio Unitです。
+
+Macでモード変換のテストを実行するには次を使います。
+
+```sh
+mkdir -p .build
+xcrun clang -fobjc-arc -fblocks -framework Foundation Voice/SessionTest.m -o .build/sessiontest
+.build/sessiontest
+```

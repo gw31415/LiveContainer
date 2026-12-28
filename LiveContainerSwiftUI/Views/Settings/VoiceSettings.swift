@@ -15,6 +15,45 @@ struct VoiceSettings: View {
     @AppStorage("VoiceBypassMode") private var bypass = 0
     @AppStorage("VoiceAGCMode") private var agc = 0
 
+    @AppStorage("VoiceSessionMode") private var sessionMode = 0
+    @AppStorage("VoiceSessionMatch") private var sessionMatch = 0
+    @AppStorage("VoiceBluetoothHQ") private var bluetoothHQ = false
+
+    private var sessionControls: some View {
+        Section {
+            Picker("対象モード", selection: $sessionMatch) {
+                Text("すべて").tag(0)
+                Text("Default").tag(1)
+                Text("VoiceChat").tag(2)
+                Text("VideoChat").tag(3)
+                Text("Measurement").tag(4)
+                Text("VideoRecording").tag(5)
+                Text("GameChat").tag(6)
+            }
+            Picker("差し替え先", selection: Binding(get: { sessionMode }, set: { value in
+                sessionMode = value
+                if value != 1 { bluetoothHQ = false }
+            })) {
+                Text("アプリ設定").tag(0)
+                Text("Default").tag(1)
+                Text("VoiceChat").tag(2)
+                Text("VideoChat").tag(3)
+                Text("Measurement").tag(4)
+                Text("VideoRecording").tag(5)
+            }
+            if #available(iOS 26, *) {
+                Toggle("Bluetooth 高音質録音", isOn: Binding(get: { bluetoothHQ && sessionMode == 1 }, set: { on in
+                    if on { sessionMode = 1 }
+                    bluetoothHQ = on
+                }))
+            }
+        } header: {
+            Text("オーディオセッション")
+        } footer: {
+            Text("高音質録音はiOS 26以降の対応機器でDefaultを使用します。入力遅延が増える場合があります。通話中は波形ボタンの「接続」で変更・確認できます。")
+        }
+    }
+
     private func mode(_ title: String, _ selection: Binding<Int>) -> some View {
         VStack(alignment: .leading) {
             Text(title)
@@ -34,6 +73,7 @@ struct VoiceSettings: View {
                 Text("有効にしてゲストアプリを開き、画面端の波形ボタンをタップすると通話中も調整できます。48 kHzの対応アプリでのみ動作します。非対応のアプリでは元の声が送信されます。")
             }
             if enabled {
+                sessionControls
                 Section("マイク入力") {
                     Toggle("ノイズ軽減（libspecbleach）", isOn: $reduce)
                     Toggle("ノイズゲート", isOn: $gate)
