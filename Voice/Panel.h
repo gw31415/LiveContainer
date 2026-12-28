@@ -1,0 +1,267 @@
+#pragma once
+#import "Dial.h"
+
+// Host defaults are retained before LiveContainer switches to guest defaults.
+static NSUserDefaults *voicePrefs;
+static _Atomic unsigned voicePackets;
+static _Atomic bool voiceFault;
+
+static float voiceLevel(NSString *key, float fallback) {
+    NSNumber *number=[voicePrefs objectForKey:key];
+    return number ? number.floatValue : fallback;
+}
+static VoiceOptions voiceReadOptions(void) {
+    return (VoiceOptions){
+        .gate=[voicePrefs boolForKey:@"VoiceGate"],
+        .reduce=[voicePrefs boolForKey:@"VoiceReduce"],
+        .monitor=[voicePrefs boolForKey:@"VoiceMonitor"],
+        .pitch=[voicePrefs boolForKey:@"VoicePitchOn"] ? voiceLevel(@"VoicePitch",0) : 0,
+        .formant=[voicePrefs boolForKey:@"VoiceFormantOn"] ? voiceLevel(@"VoiceFormant",0) : 0,
+        .programGain=powf(10,voiceLevel(@"VoiceProgramDB",0)/20),
+        .monitorGain=powf(10,voiceLevel(@"VoiceMonitorDB",-12)/20)
+    };
+}
+
+@interface LCVoicePanel : UIView {
+    UIButton *_bubble;
+    UIView *_card;
+    UIScrollView *_scroll;
+    UILabel *_status;
+    LCVoiceDial *_pitch, *_formant;
+    UISwitch *_shift, *_shape, *_gate, *_reduce, *_loop;
+    UISlider *_program, *_monitor;
+    UILabel *_pitchText, *_formantText, *_programText, *_monitorText;
+    NSTimer *_timer;
+    unsigned _last;
+    CGPoint _anchor;
+    BOOL _dirty;
+}
+@end
+
+@implementation LCVoicePanel
+- (UILabel *)label:(NSString *)text frame:(CGRect)frame size:(CGFloat)size {
+    UILabel *label=[[UILabel alloc] initWithFrame:frame];
+    label.text=text;
+    label.font=[UIFont systemFontOfSize:size weight:UIFontWeightMedium];
+    label.textColor=UIColor.whiteColor;
+    label.adjustsFontSizeToFitWidth=YES;
+    [_scroll addSubview:label];
+    return label;
+}
+- (UISwitch *)toggle:(NSString *)key title:(NSString *)name x:(CGFloat)x y:(CGFloat)y {
+    UISwitch *control=[[UISwitch alloc] initWithFrame:CGRectMake(x,y,51,31)];
+    control.on=[voicePrefs boolForKey:key];
+    control.accessibilityLabel=name;
+    control.onTintColor=UIColor.systemTealColor;
+    [control addTarget:self action:@selector(changed:) forControlEvents:UIControlEventValueChanged];
+    [_scroll addSubview:control];
+    return control;
+}
+- (LCVoiceDial *)dial:(NSString *)key title:(NSString *)name x:(CGFloat)x color:(UIColor *)color {
+    LCVoiceDial *dial=[[LCVoiceDial alloc] initWithFrame:CGRectMake(x,38,114,86)];
+    dial.tintColor=color;
+    dial.accessibilityLabel=name;
+    dial.value=voiceLevel(key,0);
+    [dial addTarget:self action:@selector(changed:) forControlEvents:UIControlEventValueChanged];
+    [_scroll addSubview:dial];
+    return dial;
+}
+- (UISlider *)level:(NSString *)key title:(NSString *)name y:(CGFloat)y monitor:(BOOL)monitor {
+    UISlider *slider=[[UISlider alloc] initWithFrame:CGRectMake(18,y,264,36)];
+    slider.minimumValue=-60;
+    slider.maximumValue=monitor ? 12 : 0;
+    slider.value=voiceLevel(key,monitor ? -12 : 0);
+    slider.continuous=YES;
+    slider.accessibilityLabel=name;
+    slider.tintColor=monitor ? UIColor.systemTealColor : UIColor.systemBlueColor;
+    [slider addTarget:self action:@selector(changed:) forControlEvents:UIControlEventValueChanged];
+    [_scroll addSubview:slider];
+    return slider;
+}
+- (instancetype)initWithFrame:(CGRect)frame {
+    if (!(self=[super initWithFrame:frame])) return nil;
+    self.autoresizingMask=UIViewAutoresizingFlexibleWidth|UIViewAutoresizingFlexibleHeight;
+    self.overrideUserInterfaceStyle=UIUserInterfaceStyleDark;
+    _anchor=CGPointMake(1,.36);
+    _bubble=[UIButton buttonWithType:UIButtonTypeSystem];
+    _bubble.frame=CGRectMake(0,0,48,48);
+    _bubble.backgroundColor=[UIColor colorWithRed:.09 green:.12 blue:.19 alpha:.96];
+    _bubble.layer.cornerRadius=24;
+    _bubble.tintColor=UIColor.systemTealColor;
+    [_bubble setImage:[UIImage systemImageNamed:@"waveform"] forState:UIControlStateNormal];
+    _bubble.accessibilityLabel=@"AudioRouter";
+    [_bubble addTarget:self action:@selector(togglePanel) forControlEvents:UIControlEventTouchUpInside];
+    [_bubble addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(move:)]];
+    [self addSubview:_bubble];
+    _card=[[UIView alloc] initWithFrame:CGRectZero];
+    _card.backgroundColor=_bubble.backgroundColor;
+    _card.layer.cornerRadius=22;
+    _card.layer.cornerCurve=kCACornerCurveContinuous;
+    _card.clipsToBounds=YES;
+    _card.hidden=YES;
+    [self addSubview:_card];
+    UIView *header=[[UIView alloc] initWithFrame:CGRectMake(0,0,248,64)];
+    [_card addSubview:header];
+    [header addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(move:)]];
+    _scroll=[[UIScrollView alloc] initWithFrame:CGRectZero];
+    _scroll.contentInsetAdjustmentBehavior=UIScrollViewContentInsetAdjustmentNever;
+    // Once a control has the touch, scrolling must not interrupt a long dial drag.
+    _scroll.delaysContentTouches=NO;
+    _scroll.canCancelContentTouches=NO;
+    _scroll.contentSize=CGSizeMake(300,434);
+    [_card addSubview:_scroll];
+    UILabel *title=[self label:@"AudioRouter" frame:CGRectMake(18,8,217,24) size:19];
+    [header addSubview:title];
+    _status=[self label:@"マイク入力待ち" frame:CGRectMake(18,32,226,22) size:12];
+    [header addSubview:_status];
+    UIButton *close=[UIButton buttonWithType:UIButtonTypeSystem];
+    close.frame=CGRectMake(248,5,48,48);
+    close.tintColor=UIColor.secondaryLabelColor;
+    close.accessibilityLabel=@"折りたたむ";
+    [close setImage:[UIImage systemImageNamed:@"xmark.circle.fill"] forState:UIControlStateNormal];
+    [close addTarget:self action:@selector(togglePanel) forControlEvents:UIControlEventTouchUpInside];
+    [_card addSubview:close];
+
+    [self label:@"Pitch" frame:CGRectMake(19,2,64,34) size:16];
+    [self label:@"Formant" frame:CGRectMake(157,2,72,34) size:16];
+    _shift=[self toggle:@"VoicePitchOn" title:@"Pitch" x:85 y:4];
+    _shape=[self toggle:@"VoiceFormantOn" title:@"Formant" x:231 y:4];
+    _pitch=[self dial:@"VoicePitch" title:@"Pitch" x:20 color:UIColor.systemBlueColor];
+    _formant=[self dial:@"VoiceFormant" title:@"Formant" x:166 color:UIColor.systemPurpleColor];
+    _pitchText=[self label:@"" frame:CGRectMake(20,110,114,25) size:17];
+    _formantText=[self label:@"" frame:CGRectMake(166,110,114,25) size:17];
+    _pitchText.textAlignment=_formantText.textAlignment=NSTextAlignmentCenter;
+    _pitchText.textColor=_pitch.tintColor;
+    _formantText.textColor=_formant.tintColor;
+    UILabel *hint=[self label:@"上下にドラッグ  ·  ダブルタップで 0" frame:CGRectMake(10,137,280,20) size:12];
+    hint.textColor=UIColor.secondaryLabelColor;
+    hint.textAlignment=NSTextAlignmentCenter;
+    [self label:@"ノイズ軽減" frame:CGRectMake(18,164,190,33) size:15];
+    [self label:@"ノイズゲート" frame:CGRectMake(18,205,190,33) size:15];
+    [self label:@"ループバック" frame:CGRectMake(18,246,190,33) size:15];
+    _reduce=[self toggle:@"VoiceReduce" title:@"ノイズ軽減" x:231 y:165];
+    _gate=[self toggle:@"VoiceGate" title:@"ノイズゲート" x:231 y:206];
+    _loop=[self toggle:@"VoiceMonitor" title:@"ループバック" x:231 y:247];
+    _programText=[self label:@"" frame:CGRectMake(18,289,264,24) size:14];
+    _monitorText=[self label:@"" frame:CGRectMake(18,355,264,24) size:14];
+    _program=[self level:@"VoiceProgramDB" title:@"アプリ音量" y:313 monitor:NO];
+    _monitor=[self level:@"VoiceMonitorDB" title:@"自分の声" y:379 monitor:YES];
+    [self refresh];
+    return self;
+}
+- (void)refresh {
+    _pitch.enabled=_shift.on;
+    _formant.enabled=_shape.on;
+    _pitch.alpha=_pitchText.alpha=_shift.on ? 1 : .4;
+    _formant.alpha=_formantText.alpha=_shape.on ? 1 : .4;
+    _monitor.enabled=_program.enabled=_loop.on;
+    _pitchText.text=[NSString stringWithFormat:@"%+.2f st",_pitch.value];
+    _formantText.text=[NSString stringWithFormat:@"%+.2f st",_formant.value];
+    _programText.text=[NSString stringWithFormat:@"アプリ音量   %+.1f dB",_program.value];
+    _monitorText.text=[NSString stringWithFormat:@"自分の声   %+.1f dB",_monitor.value];
+}
+- (void)changed:(UIControl *)sender {
+    voicePublish((VoiceOptions){
+        .gate=_gate.on,.reduce=_reduce.on,.monitor=_loop.on,
+        .pitch=_shift.on ? _pitch.value : 0,
+        .formant=_shape.on ? _formant.value : 0,
+        .programGain=powf(10,_program.value/20),
+        .monitorGain=powf(10,_monitor.value/20)
+    });
+    [self refresh];
+    _dirty=YES;
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(save) object:nil];
+    [self performSelector:@selector(save) withObject:nil afterDelay:.25];
+}
+- (void)save {
+    if (!_dirty) return;
+    _dirty=NO;
+    [voicePrefs setBool:_gate.on forKey:@"VoiceGate"];
+    [voicePrefs setBool:_reduce.on forKey:@"VoiceReduce"];
+    [voicePrefs setBool:_loop.on forKey:@"VoiceMonitor"];
+    [voicePrefs setBool:_shift.on forKey:@"VoicePitchOn"];
+    [voicePrefs setBool:_shape.on forKey:@"VoiceFormantOn"];
+    [voicePrefs setDouble:_pitch.value forKey:@"VoicePitch"];
+    [voicePrefs setDouble:_formant.value forKey:@"VoiceFormant"];
+    [voicePrefs setDouble:_program.value forKey:@"VoiceProgramDB"];
+    [voicePrefs setDouble:_monitor.value forKey:@"VoiceMonitorDB"];
+}
+- (void)tick {
+    unsigned current=atomic_load(&voicePackets);
+    BOOL active=current!=_last;
+    _last=current;
+    _status.textColor=active ? UIColor.systemTealColor : UIColor.systemOrangeColor;
+    if (!active) _status.text=@"入力未検出 · 元の声が届く可能性あり";
+    else if (atomic_load(&voiceFault)) {
+        _status.text=@"処理エラー · 入力を消音中";
+        _status.textColor=UIColor.systemRedColor;
+    } else if (_loop.on && !atomic_load(&voiceHeadphones)) _status.text=@"48 kHz · モニターにはイヤホンを接続";
+    else _status.text=@"48 kHz · マイク入力を検出";
+}
+- (void)togglePanel {
+    _card.hidden=!_card.hidden;
+    _bubble.hidden=!_card.hidden;
+    [_timer invalidate];
+    _timer=nil;
+    if (_card.hidden) [self save];
+    else {
+        _last=atomic_load(&voicePackets);
+        [self tick];
+        _timer=[NSTimer timerWithTimeInterval:.5 target:self selector:@selector(timerFired:) userInfo:nil repeats:YES];
+        [NSRunLoop.mainRunLoop addTimer:_timer forMode:NSRunLoopCommonModes];
+    }
+    [self setNeedsLayout];
+}
+- (void)timerFired:(NSTimer *)timer { [self tick]; }
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    UIView *hit=[super hitTest:point withEvent:event];
+    return hit==self ? nil : hit;
+}
+- (CGRect)area { return CGRectInset(UIEdgeInsetsInsetRect(self.bounds,self.safeAreaInsets),6,6); }
+- (void)move:(UIPanGestureRecognizer *)pan {
+    UIView *target=_card.hidden ? _bubble : _card;
+    CGRect area=[self area];
+    CGPoint d=[pan translationInView:self];
+    [pan setTranslation:CGPointZero inView:self];
+    CGFloat w=area.size.width-target.frame.size.width, h=area.size.height-target.frame.size.height;
+    if (w>0) _anchor.x=MAX(0,MIN(1,_anchor.x+d.x/w));
+    if (h>0) _anchor.y=MAX(0,MIN(1,_anchor.y+d.y/h));
+    [self setNeedsLayout];
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGRect area=[self area];
+    CGFloat w=MAX(1,MIN(300,area.size.width)), h=MAX(80,MIN(498,area.size.height));
+    _card.frame=CGRectMake(area.origin.x+(area.size.width-w)*_anchor.x,area.origin.y+(area.size.height-h)*_anchor.y,w,h);
+    _scroll.frame=CGRectMake(0,64,w,h-64);
+    _bubble.frame=CGRectMake(area.origin.x+(area.size.width-48)*_anchor.x,area.origin.y+(area.size.height-48)*_anchor.y,48,48);
+}
+@end
+
+static void voiceObserveWindows(void) {
+    static LCVoicePanel *panel;
+    NSNotificationCenter *center=NSNotificationCenter.defaultCenter;
+    void (^attach)(UIWindow *)=^(UIWindow *window) {
+        if (window.windowLevel!=UIWindowLevelNormal || !window.rootViewController) return;
+        if (!panel) panel=[[LCVoicePanel alloc] initWithFrame:window.bounds];
+        panel.frame=window.bounds;
+        if (panel.superview!=window) [window addSubview:panel];
+        else [window bringSubviewToFront:panel];
+    };
+    [center addObserverForName:UIWindowDidBecomeKeyNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note){
+        UIWindow *window=note.object;
+        // Wait until the guest has installed its root view before placing controls.
+        dispatch_async(dispatch_get_main_queue(),^{ if (window.isKeyWindow) attach(window); });
+    }];
+    [center addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note){
+        UIApplication *app=note.object;
+        for (UIScene *scene in app.connectedScenes) {
+            if (![scene isKindOfClass:UIWindowScene.class] || scene.activationState!=UISceneActivationStateForegroundActive) continue;
+            UIWindow *window=((UIWindowScene *)scene).keyWindow;
+            if (window) { attach(window); break; }
+        }
+    }];
+    [center addObserverForName:UIApplicationWillResignActiveNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note){
+        [panel save];
+    }];
+}

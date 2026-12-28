@@ -16,8 +16,9 @@ typedef struct VoiceUnit {
 } VoiceUnit;
 
 static VoiceUnit voiceUnits[4];
-static VoiceOptions voiceOptions;
+
 static _Atomic bool voiceHeadphones;
+#import "Panel.h"
 static char voiceBundle[PATH_MAX];
 
 // dyld and Foundation can use different aliases for the same sandbox.
@@ -83,8 +84,10 @@ static OSStatus voiceStart(AudioUnit unit) {
                                               kAudioUnitScope_Input, 1, &enabled, &size);
         v->input = (status || enabled) ? voiceStream(unit, kAudioUnitScope_Output, 1) : (VoiceFormat){0};
         v->output = voiceStream(unit, kAudioUnitScope_Input, 0);
-        voiceReset(&v->chain, voiceOptions);
-        if (voiceOptions.monitor) voiceRoute();
+        if (v->input.channels) {
+            voiceReset(&v->chain,voiceSnapshot());
+            voiceRoute();
+        } else voiceDisposeChain(&v->chain);
         atomic_store(&v->running, true);
     }
     OSStatus result = AudioOutputUnitStart(unit);
@@ -104,7 +107,7 @@ static OSStatus voiceDispose(AudioComponentInstance unit) {
     OSStatus result = AudioComponentInstanceDispose(unit);
     if (!result && v) {
         atomic_store(&v->running, false);
-        voiceReset(&v->chain, (VoiceOptions){0});
+        voiceDisposeChain(&v->chain);
         while (v->callbacks) {
             VoiceCallback *cb = v->callbacks;
             v->callbacks = cb->next;
@@ -120,8 +123,11 @@ static OSStatus voiceCapture(AudioUnit u, AudioUnitRenderActionFlags *flags,
     OSStatus result = AudioUnitRender(u,flags,time,bus,n,a);
     if (result || bus != 1 || (flags && (*flags & kAudioUnitRenderAction_OutputIsSilence))) return result;
     VoiceUnit *v = voiceFind(u);
-    if (v && atomic_load(&v->running))
+    if (v && atomic_load(&v->running) && voiceValid(v->input,a,n)) {
         voiceInput(&v->chain,v->input,a,n,atomic_load(&voiceHeadphones));
+        atomic_store_explicit(&voiceFault,v->chain.failed,memory_order_relaxed);
+        atomic_fetch_add_explicit(&voicePackets,1,memory_order_relaxed);
+    }
     return result;
 }
 
@@ -160,20 +166,13 @@ static void voiceInstall(NSUserDefaults *prefs, NSBundle *guest) {
     if (![prefs boolForKey:@"VoiceEnabled"]) return;
     NSString *path = [guest.bundlePath stringByAppendingString:@"/"];
     if (!path || strlcpy(voiceBundle,voicePath(path.fileSystemRepresentation),sizeof(voiceBundle)) >= sizeof(voiceBundle)) return;
-    voiceOptions = (VoiceOptions){
-        .gate = [prefs boolForKey:@"VoiceGate"],
-        .reduce = [prefs boolForKey:@"VoiceReduce"],
-        .monitor = [prefs boolForKey:@"VoiceMonitor"],
-        .pitch = [prefs boolForKey:@"VoicePitchOn"] ? [prefs floatForKey:@"VoicePitch"] : 0,
-        .formant = [prefs boolForKey:@"VoiceFormantOn"] ? [prefs floatForKey:@"VoiceFormant"] : 0,
-        .programGain = powf(10,[prefs floatForKey:@"VoiceProgramDB"]/20),
-        .monitorGain = powf(10,[[prefs objectForKey:@"VoiceMonitorDB"] ?: @(-12) floatValue]/20)
-    };
-    if (voiceOptions.monitor) {
-        [NSNotificationCenter.defaultCenter addObserverForName:AVAudioSessionRouteChangeNotification
-            object:nil queue:nil usingBlock:^(NSNotification *note){ voiceRoute(); }];
-        litehook_rebind_symbol(NULL, AudioUnitSetProperty, voiceProperty, voiceGuestImage);
-    }
+    voicePrefs=prefs;
+    voicePublish(voiceReadOptions());
+    voiceObserveWindows();
+    [NSNotificationCenter.defaultCenter addObserverForName:AVAudioSessionRouteChangeNotification
+        object:nil queue:nil usingBlock:^(NSNotification *note){ voiceRoute(); }];
+    // Install even when monitoring starts off, so it can be enabled mid-call.
+    litehook_rebind_symbol(NULL, AudioUnitSetProperty, voiceProperty, voiceGuestImage);
     litehook_rebind_symbol(NULL, AudioOutputUnitStart, voiceStart, voiceGuestImage);
     litehook_rebind_symbol(NULL, AudioOutputUnitStop, voiceStop, voiceGuestImage);
     litehook_rebind_symbol(NULL, AudioComponentInstanceDispose, voiceDispose, voiceGuestImage);
