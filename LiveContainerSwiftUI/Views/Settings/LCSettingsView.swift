@@ -82,6 +82,13 @@ struct LCSettingsView: View {
     var body: some View {
         NavigationView {
             Form {
+                if NSClassFromString("LCVoiceSupport") != nil {
+                    Section {
+                        NavigationLink(destination: VoiceSettings()) {
+                            Label("AudioRouter", systemImage: "waveform")
+                        }
+                    }
+                }
                 if sharedModel.multiLCStatus != 2 {
                     Section{
                         if !certificateDataFound {

@@ -18,6 +18,14 @@
 #import "Tweaks/Tweaks.h"
 #include <mach-o/ldsyms.h>
 
+#ifdef LC_VOICE
+#include "../Voice/Hooks.inc"
+@interface LCVoiceSupport : NSObject
+@end
+@implementation LCVoiceSupport
+@end
+#endif
+
 extern char **environ;
 static int (*appMain)(int, char**, char**);
 NSUserDefaults *lcUserDefaults;
@@ -591,6 +599,9 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
     }
     
     // hook NSUserDefault before running libraries' initializers
+#ifdef LC_VOICE
+    if (!isSideStore) voiceInstall(lcUserDefaults, appBundle);
+#endif
     NUDGuestHooksInit();
     if ([guestAppInfo[@"helperProcessesSupport"] boolValue]) {
         NSExtensionGuestHooksInit(appBundle.bundleURL, [NSURL fileURLWithPath:newHomePath isDirectory:YES]);
