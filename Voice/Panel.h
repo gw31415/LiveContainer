@@ -10,6 +10,10 @@ static float voiceLevel(NSString *key, float fallback) {
     NSNumber *number=[voicePrefs objectForKey:key];
     return number ? number.floatValue : fallback;
 }
+static void voiceSetInputDB(float db) {
+    atomic_store(&voiceInputGain,powf(10,fminf(12,fmaxf(-36,db))/20));
+}
+static float voiceDB(float v) { return 20*log10f(fmaxf(1e-6f,v)); }
 static VoiceOptions voiceReadOptions(void) {
     return (VoiceOptions){
         .gate=[voicePrefs boolForKey:@"VoiceGate"],
@@ -31,7 +35,8 @@ static VoiceOptions voiceReadOptions(void) {
     UIButton *_destination, *_source;
     NSInteger _selectedMode, _matchMode;
     UISwitch *_quality;
-    UILabel *_sessionDetails;
+    UILabel *_sessionDetails, *_unitInfo, *_gainInfo, *_hardwareInfo, *_power;
+    UISlider *_hardware, *_input;
     UISegmentedControl *_tabs, *_bypass, *_agc;
     UIProgressView *_meters[3];
     UILabel *_readings[3], *_shortages, *_actual;
@@ -123,7 +128,11 @@ static VoiceOptions voiceReadOptions(void) {
     [self updateMeters];
 }
 - (void)updateMeters {
-    if (!_sessionPage.hidden && !(_ticks++%10)) _sessionDetails.text=lcSessionDetails();
+    if (!_sessionPage.hidden && !(_ticks++%10)) {
+        _sessionDetails.text=lcSessionDetails();
+        NSArray *names=@[@"—",@"RemoteIO",@"VPIO"];
+        _unitInfo.text=[NSString stringWithFormat:@"AU 要求 %@  /  最終起動 %@",names[atomic_load(&voiceRequestedAU)],names[atomic_load(&voiceActiveAU)]];
+    }
     if (_diagnostics.hidden) return;
     for (int i=0;i<VoiceStageCount;i++) {
         float peak=voiceTakePeak(i);
@@ -131,6 +140,12 @@ static VoiceOptions voiceReadOptions(void) {
         _meters[i].progress=fmaxf(0,1+db/72);
         _readings[i].text=peak>0 ? [NSString stringWithFormat:@"%.1f",db] : @"−∞";
     }
+    _power.text=[NSString stringWithFormat:@"RMS 入力 %.1f  /  Koe後 %.1f dBFS",voiceDB(voiceMicRMS),voiceDB(voiceOutRMS)];
+    _gainInfo.text=[NSString stringWithFormat:@"入力ゲイン  %+.1f dB",_input.value];
+    AVAudioSession *session=AVAudioSession.sharedInstance;
+    _hardware.enabled=session.inputGainSettable;
+    if (!_hardware.tracking) _hardware.value=session.inputGain;
+    _hardwareInfo.text=_hardware.enabled ? [NSString stringWithFormat:@"機器ゲイン  %.0f%%",100*session.inputGain] : @"機器ゲイン  変更非対応";
     unsigned count=atomic_load(&voiceUnderruns)-_baseCount;
     unsigned frames=atomic_load(&voiceMissingFrames)-_baseFrames;
     _shortages.text=[NSString stringWithFormat:@"不足 %u 回  ·  %.1f ms",count,frames/48.0];
@@ -192,7 +207,7 @@ static VoiceOptions voiceReadOptions(void) {
     _sessionPage=[[UIScrollView alloc] initWithFrame:CGRectZero];
     _sessionPage.hidden=YES;
     _sessionPage.contentInsetAdjustmentBehavior=UIScrollViewContentInsetAdjustmentNever;
-    _sessionPage.contentSize=CGSizeMake(300,466);
+    _sessionPage.contentSize=CGSizeMake(300,595);
     [_card addSubview:_sessionPage];
     _source=[self modeMenu:@"対象モード" y:0];
     _destination=[self modeMenu:@"差し替え先" y:44];
@@ -228,6 +243,34 @@ static VoiceOptions voiceReadOptions(void) {
     _sessionDetails.numberOfLines=0;
     _sessionDetails.adjustsFontSizeToFitWidth=NO;
     [_sessionPage addSubview:_sessionDetails];
+    _unitInfo=[self diagnosticLabel:@"" y:462];
+    _unitInfo.adjustsFontSizeToFitWidth=YES;
+    [_sessionPage addSubview:_unitInfo];
+    UISegmentedControl *unit=[[UISegmentedControl alloc] initWithItems:@[@"アプリ設定",@"RemoteIO",@"VPIO"]];
+    unit.frame=CGRectMake(16,491,268,34);
+    unit.selectedSegmentIndex=atomic_load(&voiceUnitMode);
+    [unit addTarget:self action:@selector(changeUnit:) forControlEvents:UIControlEventValueChanged];
+    [_sessionPage addSubview:unit];
+    [_sessionPage addSubview:[self diagnosticLabel:@"次回の生成時に適用（要再起動）" y:534]];
+}
+- (void)changeUnit:(UISegmentedControl *)control {
+    atomic_store(&voiceUnitMode,(unsigned)control.selectedSegmentIndex);
+    [voicePrefs setInteger:control.selectedSegmentIndex forKey:@"VoiceUnitMode"];
+}
+- (void)gainChanged:(UISlider *)slider {
+    if (slider==_hardware) {
+        if (![AVAudioSession.sharedInstance setInputGain:slider.value error:nil])
+            slider.value=AVAudioSession.sharedInstance.inputGain;
+    } else {
+        voiceSetInputDB(slider.value);
+        [voicePrefs setFloat:slider.value forKey:@"VoiceInputDB"];
+    }
+}
+- (UISlider *)gainControl:(CGFloat)y {
+    UISlider *slider=[[UISlider alloc] initWithFrame:CGRectMake(16,y,268,36)];
+    [slider addTarget:self action:@selector(gainChanged:) forControlEvents:UIControlEventValueChanged];
+    [_diagnostics addSubview:slider];
+    return slider;
 }
 - (void)buildDiagnostics {
     _tabs=[[UISegmentedControl alloc] initWithItems:@[@"音声調整",@"診断",@"接続"]];
@@ -236,7 +279,7 @@ static VoiceOptions voiceReadOptions(void) {
     [_tabs addTarget:self action:@selector(selectPage) forControlEvents:UIControlEventValueChanged];
     [_card addSubview:_tabs];
     _diagnostics=[[UIScrollView alloc] initWithFrame:CGRectZero];
-    _diagnostics.contentSize=CGSizeMake(300,426);
+    _diagnostics.contentSize=CGSizeMake(300,675);
     _diagnostics.contentInsetAdjustmentBehavior=UIScrollViewContentInsetAdjustmentNever;
     _diagnostics.hidden=YES;
     [_card addSubview:_diagnostics];
@@ -265,6 +308,17 @@ static VoiceOptions voiceReadOptions(void) {
     [reset setTitle:@"リセット" forState:UIControlStateNormal];
     [reset addTarget:self action:@selector(resetShortages) forControlEvents:UIControlEventTouchUpInside];
     [_diagnostics addSubview:reset];
+    _power=[self diagnosticLabel:@"" y:430];
+    _power.adjustsFontSizeToFitWidth=YES;
+    _gainInfo=[self diagnosticLabel:@"" y:469];
+    _input=[self gainControl:496];
+    _input.minimumValue=-36; _input.maximumValue=12;
+    _input.value=voiceLevel(@"VoiceInputDB",0);
+    _input.accessibilityLabel=@"入力ゲイン dB";
+    _hardwareInfo=[self diagnosticLabel:@"" y:547];
+    _hardware=[self gainControl:574];
+    _hardware.accessibilityLabel=@"機器の入力ゲイン";
+    [self diagnosticLabel:@"機器ゲインは現在の入力のみ" y:618];
     _bypass=[self choice:@"VoiceBypassMode" title:@"iOS音声処理のバイパス" y:188];
     _agc=[self choice:@"VoiceAGCMode" title:@"自動ゲイン調整（AGC）" y:253];
     _actual=[self diagnosticLabel:@"" y:318];

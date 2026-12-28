@@ -79,3 +79,22 @@ mkdir -p .build
 xcrun clang -fobjc-arc -fblocks -framework Foundation Voice/SessionTest.m -o .build/sessiontest
 .build/sessiontest
 ```
+
+### Comparing mic paths
+
+In AudioRouter settings open 録音比較・ノイズ測定. Record RemoteIO and
+VoiceProcessingIO separately. Use the same mic, keep quiet until 3 s and
+then repeat the same phrase. Background is RMS from 1–3 s, before PCM16
+quantization. Peak and RMS cover the whole take. Each take contains the AU
+output (including device processing) and the same frames after input trim
+and the configured voice chain, without monitor gain or Discord processing.
+Lab VPIO forces bypass off and honors the AGC preference. Check the reported
+route and HQ state for both takes. No normalization is applied. Clips live
+in memory until dismissal, with a temporary WAV created for sharing.
+
+Guest overrides apply to direct Apple I/O component creation calls in guest
+images. Restart the guest after changes. A failed replacement creation falls
+back to the requested component. Framework-internal creation, incompatible
+guest property writes and OS routing can prevent the requested result.
+Check 接続 for the last requested and last successfully started input AU.
+診断 shows pre-trim and post-chain block RMS and hardware gain where writable.

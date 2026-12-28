@@ -70,6 +70,38 @@ static NSString *voiceProcessingStatus(void) {
     }
 }
 #import "Session.h"
+static _Atomic unsigned voiceUnitMode, voiceRequestedAU, voiceActiveAU;
+static unsigned voiceKind(OSType sub) {
+    return sub==kAudioUnitSubType_RemoteIO ? 1 : sub==kAudioUnitSubType_VoiceProcessingIO ? 2 : 0;
+}
+static AudioComponent voiceComponent(AudioComponent original) {
+    AudioComponentDescription d={0};
+    if (!original || AudioComponentGetDescription(original,&d) ||
+        d.componentType!=kAudioUnitType_Output || d.componentManufacturer!=kAudioUnitManufacturer_Apple)
+        return original;
+    unsigned kind=voiceKind(d.componentSubType);
+    if (!kind) return original;
+    atomic_store(&voiceRequestedAU,kind);
+    unsigned mode=atomic_load(&voiceUnitMode);
+    if (!mode || mode>2 || mode==kind) return original;
+    d.componentSubType=mode==1 ? kAudioUnitSubType_RemoteIO : kAudioUnitSubType_VoiceProcessingIO;
+    d.componentFlags=d.componentFlagsMask=0;
+    return AudioComponentFindNext(NULL,&d) ?: original;
+}
+static OSStatus voiceNew(AudioComponent original, AudioComponentInstance *out) {
+    AudioComponent selected=voiceComponent(original);
+    OSStatus err=AudioComponentInstanceNew(selected,out);
+    return err && selected!=original ? AudioComponentInstanceNew(original,out) : err;
+}
+static void voiceInstantiate(AudioComponent original, AudioComponentInstantiationOptions options,
+                             void (^done)(AudioComponentInstance,OSStatus)) {
+    AudioComponent selected=voiceComponent(original);
+    if (selected==original) return AudioComponentInstantiate(original,options,done);
+    AudioComponentInstantiate(selected,options,^(AudioComponentInstance instance, OSStatus err) {
+        if (err && !instance) AudioComponentInstantiate(original,options,done);
+        else done(instance,err);
+    });
+}
 #import "Panel.h"
 static char voiceBundle[PATH_MAX];
 
@@ -150,6 +182,11 @@ static OSStatus voiceStart(AudioUnit unit) {
         atomic_store(&v->running, true);
     }
     OSStatus result = AudioOutputUnitStart(unit);
+    if (!result && v && v->input.channels) {
+        AudioComponentDescription active={0};
+        if (!AudioComponentGetDescription(AudioComponentInstanceGetComponent(unit),&active))
+            atomic_store(&voiceActiveAU,voiceKind(active.componentSubType));
+    }
     if (result && v) {
         @synchronized(voicePropertyLock) { v->processing.active=false; }
         atomic_store(&v->running,false);
@@ -235,6 +272,8 @@ static void voiceInstall(NSUserDefaults *prefs, NSBundle *guest) {
     NSString *path = [guest.bundlePath stringByAppendingString:@"/"];
     if (!path || strlcpy(voiceBundle,voicePath(path.fileSystemRepresentation),sizeof(voiceBundle)) >= sizeof(voiceBundle)) return;
     voicePrefs=prefs;
+    atomic_store(&voiceUnitMode,(unsigned)[prefs integerForKey:@"VoiceUnitMode"]);
+    voiceSetInputDB(voiceLevel(@"VoiceInputDB",0));
     voicePropertyLock=[NSObject new];
     voicePreferences((unsigned)[prefs integerForKey:@"VoiceBypassMode"],
                      (unsigned)[prefs integerForKey:@"VoiceAGCMode"]);
@@ -244,9 +283,13 @@ static void voiceInstall(NSUserDefaults *prefs, NSBundle *guest) {
     [NSNotificationCenter.defaultCenter addObserverForName:AVAudioSessionRouteChangeNotification
         object:nil queue:nil usingBlock:^(NSNotification *note){ voiceRoute(); }];
     // Install even when monitoring starts off, so it can be enabled mid-call.
+    litehook_rebind_symbol(NULL, AudioComponentInstanceNew, voiceNew, voiceGuestImage);
+    litehook_rebind_symbol(NULL, AudioComponentInstantiate, voiceInstantiate, voiceGuestImage);
     litehook_rebind_symbol(NULL, AudioUnitSetProperty, voiceProperty, voiceGuestImage);
     litehook_rebind_symbol(NULL, AudioOutputUnitStart, voiceStart, voiceGuestImage);
     litehook_rebind_symbol(NULL, AudioOutputUnitStop, voiceStop, voiceGuestImage);
     litehook_rebind_symbol(NULL, AudioComponentInstanceDispose, voiceDispose, voiceGuestImage);
     litehook_rebind_symbol(NULL, AudioUnitRender, voiceCapture, voiceGuestImage);
 }
+
+#import "Lab.h"

@@ -41,7 +41,8 @@ static VoiceOptions voiceSnapshot(void) {
     };
 }
 
-// Peak magnitudes only. The panel consumes each interval with atomic exchange.
+static _Atomic float voiceInputGain=1.f, voiceMicRMS, voiceOutRMS;
+// Peak magnitudes. The panel consumes each interval with atomic exchange.
 // All units in the guest contribute, with no locks or allocations on render.
 enum { VoiceMic, VoiceClean, VoiceKoe, VoiceStageCount };
 static _Atomic unsigned voicePeaks[VoiceStageCount];
@@ -60,7 +61,7 @@ static float voiceTakePeak(unsigned stage) {
 enum { VoiceCapacity = 8192 };
 typedef struct {
     // Capture and playback never mutate the same smoothing state.
-    float pitch, formant, reduction, wet;
+    float pitch, formant, reduction, wet, inputGain;
     float delayed[128];
     unsigned cursor;
     float program, monitor;
@@ -89,6 +90,7 @@ static void voiceReset(VoiceChain *c, VoiceOptions o) {
     c->formant=o.formant;
     c->reduction=o.reduce;
     c->wet=o.gate || o.reduce || o.pitch || o.formant;
+    c->inputGain=atomic_load(&voiceInputGain);
     c->gain=!o.gate;
     c->program=o.monitor ? o.programGain : 1;
     c->monitor=o.monitor ? o.monitorGain : 0;
@@ -182,10 +184,11 @@ static void voiceInput(VoiceChain *c, VoiceFormat f, AudioBufferList *a, unsigne
     unsigned head = atomic_load_explicit(&c->head, memory_order_relaxed);
     unsigned room = VoiceCapacity - (head - atomic_load_explicit(&c->tail, memory_order_acquire));
     bool queue = listen && voiceSnapshot().monitor && room >= n;
-    float inputPeak=0, outputPeak=0;
+    float inputPeak=0, outputPeak=0, inPower=0, outPower=0;
     for (unsigned pos = 0; pos < n;) {
         VoiceOptions o=voiceSnapshot();
-        bool effect=c->wet || o.gate || o.reduce || o.pitch || o.formant || c->failed;
+        float targetGain=atomic_load_explicit(&voiceInputGain,memory_order_relaxed);
+        bool effect=targetGain!=1 || c->inputGain!=1 || c->wet || o.gate || o.reduce || o.pitch || o.formant || c->failed;
         float x[64];
         unsigned count = n - pos > 64 ? 64 : n - pos;
         for (unsigned i = 0; i < count; ++i) {
@@ -193,15 +196,23 @@ static void voiceInput(VoiceChain *c, VoiceFormat f, AudioBufferList *a, unsigne
             for (unsigned j = 0; j < f.channels; ++j)
                 x[i] += voiceRead(voiceSample(f,a,pos+i,j), f.bytes) / f.channels;
             inputPeak=fmaxf(inputPeak,fabsf(x[i]));
+            inPower+=x[i]*x[i];
+            c->inputGain=voiceApproach(c->inputGain,targetGain,1.f/480);
+            x[i]*=c->inputGain;
         }
         voiceProcess(c, x, count, o);
         for (unsigned i = 0; i < count; ++i) {
+            outPower+=x[i]*x[i];
             outputPeak=fmaxf(outputPeak,fabsf(x[i]));
             if (effect) for (unsigned j = 0; j < f.channels; ++j)
                 voiceWrite(voiceSample(f,a,pos+i,j), f.bytes, x[i]);
             if (queue) c->samples[head++ % VoiceCapacity] = voiceClip(x[i]);
         }
         pos += count;
+    }
+    if (n) {
+        atomic_store(&voiceMicRMS,sqrtf(inPower/n));
+        atomic_store(&voiceOutRMS,sqrtf(outPower/n));
     }
     voicePeak(VoiceMic,inputPeak);
     voicePeak(VoiceKoe,outputPeak);

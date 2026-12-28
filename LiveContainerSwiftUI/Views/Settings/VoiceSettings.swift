@@ -1,6 +1,18 @@
 import SwiftUI
 
+private struct VoiceLab: UIViewControllerRepresentable {
+    func makeUIViewController(context: Context) -> UIViewController {
+        guard let type = NSClassFromString("LCVoiceLabController") else { return UIViewController() }
+        let factory = type as AnyObject
+        return factory.perform(NSSelectorFromString("controller"))?.takeUnretainedValue() as? UIViewController ?? UIViewController()
+    }
+    func updateUIViewController(_ controller: UIViewController, context: Context) {}
+}
+
 struct VoiceSettings: View {
+    @AppStorage("VoiceUnitMode") private var unitMode = 0
+    @AppStorage("VoiceInputDB") private var inputDB = 0.0
+    @State private var lab = false
     @AppStorage("VoiceEnabled") private var enabled = false
     @AppStorage("VoiceGate") private var gate = false
     @AppStorage("VoiceReduce") private var reduce = false
@@ -71,6 +83,20 @@ struct VoiceSettings: View {
                 Toggle("ボイスチェンジャー", isOn: $enabled)
             } footer: {
                 Text("有効にしてゲストアプリを開き、画面端の波形ボタンをタップすると通話中も調整できます。48 kHzの対応アプリでのみ動作します。非対応のアプリでは元の声が送信されます。")
+            }
+            Section {
+                Button("録音比較・ノイズ測定") { lab = true }
+                    .sheet(isPresented: $lab) { VoiceLab() }
+                Picker("Audio Unit", selection: $unitMode) {
+                    Text("アプリ設定").tag(0)
+                    Text("RemoteIO").tag(1)
+                    Text("VoiceProcessingIO").tag(2)
+                }
+                Text("入力ゲイン  \(inputDB, specifier: "%+.1f") dB")
+                Slider(value: $inputDB, in: -36...12, step: 0.5)
+                Button("入力を 0 dB に戻す") { inputDB = 0 }
+            } footer: {
+                Text("Audio Unit の変更後はゲストを再起動してください。通話できない場合はアプリ設定に戻してください。入力ゲインは送信とモニターの両方に作用します。")
             }
             if enabled {
                 sessionControls

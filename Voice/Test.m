@@ -172,6 +172,16 @@ int main(void) {
     assert(voiceTakePeak(VoiceKoe)==0);
     puts("3 meter taps, gate and monitor underruns OK");
     voiceDisposeChain(c);
+    atomic_store(&voiceInputGain,0.5f);
+    start(c,(VoiceOptions){0});
+    for(int i=0;i<480;i++) x[i]=.25f;
+    voiceInput(c,f,&a,480,false);
+    assert(fabsf(x[479]-.125f)<.0001f);
+    assert(fabsf(voiceMicRMS-.25f)<.0001f && fabsf(voiceOutRMS-.125f)<.0001f);
+    atomic_store(&voiceInputGain,1.f);
+    voiceInput(c,f,&a,480,false);
+    assert(x[0]>.0625f && x[0]<.063f && fabsf(x[479]-.125f)<.0001f);
+    voiceDisposeChain(c);
     free(c);
     puts("Voice chain OK");
 }
