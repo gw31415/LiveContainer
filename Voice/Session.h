@@ -123,6 +123,15 @@ static void lcApplySession(void) {
     lcConfigure(s,s.category,mode,s.routeSharingPolicy,options,nil,NULL);
 }
 
+// Called only after a new Bluetooth input is selected. Reapply the saved
+// guest request after a rejection, never setPreferredInput or force an output.
+static void lcRetryHQ(void) {
+    @synchronized(lcSessionLock) {
+        if (!lcRequestHQ || (!lcSessionError && !lcSessionChanged)) return;
+    }
+    lcApplySession();
+}
+
 @implementation AVAudioSession (LCAudioRouterSession)
 - (BOOL)lcar_setCategory:(AVAudioSessionCategory)c error:(NSError **)error {
     return lcConfigure(self,c,AVAudioSessionModeDefault,AVAudioSessionRouteSharingPolicyDefault,0,
@@ -162,7 +171,20 @@ static void lcApplySession(void) {
 }
 @end
 
+// Run even when launching straight into a guest. Keep explicit custom modes
+// and any subsequent opt-out, including changes made from the guest panel.
+static void lcDefaultHQ(NSUserDefaults *prefs) {
+    if (!prefs || !lcCanRequestHQ() || [prefs boolForKey:@"VoiceHQDefaultsV1"]) return;
+    NSInteger mode=[prefs integerForKey:@"VoiceSessionMode"];
+    if (mode==LCVoiceFollow || mode==LCVoiceDefault) {
+        [prefs setInteger:LCVoiceDefault forKey:@"VoiceSessionMode"];
+        [prefs setBool:YES forKey:@"VoiceBluetoothHQ"];
+    }
+    [prefs setBool:YES forKey:@"VoiceHQDefaultsV1"];
+}
+
 static void lcInstallSession(NSUserDefaults *prefs) {
+    lcDefaultHQ(prefs);
     lcSessionLock=[NSObject new];
     lcSelectMode([prefs integerForKey:@"VoiceSessionMode"],[prefs integerForKey:@"VoiceSessionMatch"],
                  [prefs boolForKey:@"VoiceBluetoothHQ"]);

@@ -2,6 +2,7 @@
 #import <AVFoundation/AVFoundation.h>
 #include "Chain.h"
 #include "Processing.h"
+#include "Route.h"
 
 typedef struct VoiceCallback {
     AURenderCallbackStruct original;
@@ -12,6 +13,10 @@ typedef struct VoiceUnit {
     _Atomic(AudioUnit) unit;
     _Atomic bool running;
     VoiceFormat input, output;
+    _Atomic unsigned captures, plays;
+    unsigned serial;
+    bool inputEnabled;
+    CFTimeInterval lastRepair;
     VoiceCallback *callbacks;
     VoiceChain chain;
     VoiceProcessing processing;
@@ -102,6 +107,14 @@ static void voiceInstantiate(AudioComponent original, AudioComponentInstantiatio
         else done(instance,err);
     });
 }
+static _Atomic unsigned voiceRepairs;
+static _Atomic OSStatus voiceRepairError;
+static void voicePreferShortIO(void) {
+    AVAudioSession *s=AVAudioSession.sharedInstance;
+    if ([s.category isEqual:AVAudioSessionCategoryPlayAndRecord] && s.IOBufferDuration>.0051 &&
+        (s.preferredIOBufferDuration<=0 || s.preferredIOBufferDuration>.0051))
+        [s setPreferredIOBufferDuration:.005 error:nil];
+}
 #import "Panel.h"
 static char voiceBundle[PATH_MAX];
 
@@ -160,13 +173,20 @@ static VoiceFormat voiceStream(AudioUnit u, AudioUnitScope scope, UInt32 bus) {
     return voiceFormat(f);
 }
 
-static OSStatus voiceStart(AudioUnit unit) {
+static OSStatus voiceStartLocked(AudioUnit unit) {
     VoiceUnit *v = voiceTrack(unit);
     if (v && !atomic_load(&v->running)) {
+        atomic_store(&v->captures,0);
+        atomic_store(&v->plays,0);
         UInt32 enabled = 0, size = sizeof(enabled);
         OSStatus status = AudioUnitGetProperty(unit, kAudioOutputUnitProperty_EnableIO,
                                               kAudioUnitScope_Input, 1, &enabled, &size);
-        v->input = (status || enabled) ? voiceStream(unit, kAudioUnitScope_Output, 1) : (VoiceFormat){0};
+        AudioComponentDescription kind={0};
+        AudioComponentGetDescription(AudioComponentInstanceGetComponent(unit),&kind);
+        if (enabled && voiceSnapshot().monitor && voiceKind(kind.componentSubType)==1)
+            voicePreferShortIO();
+        v->inputEnabled=status || enabled;
+        v->input = v->inputEnabled ? voiceStream(unit, kAudioUnitScope_Output, 1) : (VoiceFormat){0};
         v->output = voiceStream(unit, kAudioUnitScope_Input, 0);
         if (v->input.channels) {
             AudioComponentDescription desc={0};
@@ -194,7 +214,7 @@ static OSStatus voiceStart(AudioUnit unit) {
     return result;
 }
 
-static OSStatus voiceStop(AudioUnit unit) {
+static OSStatus voiceStopLocked(AudioUnit unit) {
     OSStatus result = AudioOutputUnitStop(unit);
     VoiceUnit *v = voiceFind(unit);
     if (!result && v) {
@@ -204,7 +224,7 @@ static OSStatus voiceStop(AudioUnit unit) {
     return result;
 }
 
-static OSStatus voiceDispose(AudioComponentInstance unit) {
+static OSStatus voiceDisposeLocked(AudioComponentInstance unit) {
     VoiceUnit *v = voiceFind(unit);
     if (v) {
         @synchronized(voicePropertyLock) { v->processing=(VoiceProcessing){0}; }
@@ -218,17 +238,143 @@ static OSStatus voiceDispose(AudioComponentInstance unit) {
             v->callbacks = cb->next;
             free(cb);
         }
+        v->lastRepair=0;
         atomic_store(&v->unit, NULL);
     }
     return result;
 }
 
+// Lifecycle calls are serialized with recovery. Neither audio callback takes
+// this lock. A guest stop/dispose invalidates delayed work, even on pointer reuse.
+static NSObject *voiceLifecycle;
+static dispatch_queue_t voiceRouteQueue;
+static _Atomic unsigned voiceRouteGeneration;
+static _Atomic bool voiceInterrupted;
+static unsigned voiceSerial;
+
+static OSStatus voiceStart(AudioUnit unit) {
+    @synchronized(voiceLifecycle) {
+        OSStatus e=voiceStartLocked(unit);
+        VoiceUnit *v=voiceFind(unit);
+        if (v && !e) v->serial=++voiceSerial;
+        return e;
+    }
+}
+static OSStatus voiceStop(AudioUnit unit) {
+    @synchronized(voiceLifecycle) {
+        VoiceUnit *v=voiceFind(unit);
+        if (v) v->serial=++voiceSerial;
+        return voiceStopLocked(unit);
+    }
+}
+static OSStatus voiceDispose(AudioComponentInstance unit) {
+    @synchronized(voiceLifecycle) {
+        VoiceUnit *v=voiceFind(unit);
+        if (v) v->serial=++voiceSerial;
+        return voiceDisposeLocked(unit);
+    }
+}
+
+static BOOL voiceSameFormat(VoiceFormat a,VoiceFormat b) {
+    return a.channels==b.channels && a.bytes==b.bytes && a.planar==b.planar;
+}
+static void voiceCheckRoute(VoiceUnit *v,unsigned generation) {
+    unsigned serial=v->serial;
+    unsigned input=atomic_load(&v->captures), output=atomic_load(&v->plays);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,650*NSEC_PER_MSEC),voiceRouteQueue,^{
+        @synchronized(voiceLifecycle) {
+            if (generation!=atomic_load(&voiceRouteGeneration) || atomic_load(&voiceInterrupted) ||
+                serial!=v->serial || !atomic_load(&v->running)) return;
+            AudioUnit u=atomic_load(&v->unit);
+            AVAudioSession *s=AVAudioSession.sharedInstance;
+            if (!u || ![s.category isEqual:AVAudioSessionCategoryPlayAndRecord] ||
+                !s.currentRoute.outputs.count || (v->inputEnabled && !s.currentRoute.inputs.count)) return;
+            VoiceFormat in=voiceStream(u,kAudioUnitScope_Output,1);
+            VoiceFormat out=voiceStream(u,kAudioUnitScope_Input,0);
+            BOOL changed=(v->inputEnabled && !voiceSameFormat(in,v->input)) ||
+                         !voiceSameFormat(out,v->output);
+            UInt32 running=1,size=sizeof(running);
+            BOOL stopped=!AudioUnitGetProperty(u,kAudioOutputUnitProperty_IsRunning,
+                         kAudioUnitScope_Global,0,&running,&size) && !running;
+            if (!voiceNeedsRepair(generation==atomic_load(&voiceRouteGeneration),
+                    atomic_load(&voiceInterrupted),stopped,changed,input,atomic_load(&v->captures),
+                    output,atomic_load(&v->plays))) return;
+            // Never force a route, override the selected mic, or activate a
+            // session on behalf of a guest that has ended the call.
+            CFTimeInterval now=CACurrentMediaTime();
+            if (v->lastRepair && now-v->lastRepair<3) return;
+            v->lastRepair=now;
+            OSStatus stopError=voiceStopLocked(u);
+            if (stopError && !stopped) { atomic_store(&voiceRepairError,stopError); return; }
+            if (stopped) atomic_store(&v->running,false);
+            OSStatus err=voiceStartLocked(u);
+            atomic_store(&voiceRepairError,err);
+            if (!err) atomic_fetch_add(&voiceRepairs,1);
+            else dispatch_after(dispatch_time(DISPATCH_TIME_NOW,450*NSEC_PER_MSEC),voiceRouteQueue,^{
+                @synchronized(voiceLifecycle) {
+                    if (serial!=v->serial || atomic_load(&v->unit)!=u || atomic_load(&v->running) ||
+                        atomic_load(&voiceInterrupted) || ![s.category isEqual:AVAudioSessionCategoryPlayAndRecord]) return;
+                    OSStatus retry=voiceStartLocked(u);
+                    atomic_store(&voiceRepairError,retry);
+                    if (!retry) atomic_fetch_add(&voiceRepairs,1);
+                }
+            });
+        }
+    });
+}
+
+// Serialized on voiceRouteQueue. Key by the selected input, not all available
+// devices: choosing a different mic while listening on AirPods must stick.
+static void voiceRefreshBluetooth(void) {
+    if (@available(iOS 26.0,*)) {
+        static NSString *lastInput;
+        static CFTimeInterval lastRequest;
+        AVAudioSession *s=AVAudioSession.sharedInstance;
+        AVAudioSessionPortDescription *mic=s.currentRoute.inputs.firstObject;
+        if (!mic || ![s.category isEqual:AVAudioSessionCategoryPlayAndRecord]) {
+            lastInput=nil;
+            return;
+        }
+        if ([lastInput isEqual:mic.UID]) return;
+        lastInput=[mic.UID copy];
+        AVAudioSessionCapability *hq=mic.bluetoothMicrophoneExtension.highQualityRecording;
+        if (hq.isEnabled || !(hq.isSupported || [mic.portType isEqual:AVAudioSessionPortBluetoothHFP])) return;
+        CFTimeInterval now=CACurrentMediaTime();
+        if (lastRequest && now-lastRequest<2) return;
+        lastRequest=now;
+        lcRetryHQ();
+    }
+}
+
+static void voiceRouteChanged(void) {
+    unsigned generation=atomic_fetch_add(&voiceRouteGeneration,1)+1;
+    // Suppress monitoring until the output is known to be safe again.
+    atomic_store(&voiceHeadphones,false);
+    dispatch_async(voiceRouteQueue,^{
+        if (generation!=atomic_load(&voiceRouteGeneration) || atomic_load(&voiceInterrupted)) return;
+        voiceRefreshBluetooth();
+        if (generation!=atomic_load(&voiceRouteGeneration) || atomic_load(&voiceInterrupted)) return;
+        @synchronized(voiceLifecycle) {
+            for (unsigned i=0;i<4;i++) {
+                VoiceUnit *v=&voiceUnits[i];
+                if (!atomic_load(&v->running)) continue;
+                voiceFlushMonitor(&v->chain);
+                voiceCheckRoute(v,generation);
+            }
+            if (generation==atomic_load(&voiceRouteGeneration) && !atomic_load(&voiceInterrupted))
+                voiceRoute();
+        }
+    });
+}
+
 static OSStatus voiceCapture(AudioUnit u, AudioUnitRenderActionFlags *flags,
                              const AudioTimeStamp *time, UInt32 bus, UInt32 n, AudioBufferList *a) {
     OSStatus result = AudioUnitRender(u,flags,time,bus,n,a);
-    if (result || bus != 1 || (flags && (*flags & kAudioUnitRenderAction_OutputIsSilence))) return result;
+    if (result || bus != 1) return result;
     VoiceUnit *v = voiceFind(u);
     if (v && atomic_load(&v->running) && voiceValid(v->input,a,n)) {
+        atomic_fetch_add_explicit(&v->captures,1,memory_order_relaxed);
+        if (flags && (*flags & kAudioUnitRenderAction_OutputIsSilence)) return result;
         voiceInput(&v->chain,v->input,a,n,atomic_load(&voiceHeadphones));
         atomic_store_explicit(&voiceFault,v->chain.failed,memory_order_relaxed);
         atomic_fetch_add_explicit(&voicePackets,1,memory_order_relaxed);
@@ -241,6 +387,8 @@ static OSStatus voicePlayback(void *ctx, AudioUnitRenderActionFlags *flags,
     VoiceCallback *cb = ctx;
     VoiceUnit *v = cb->owner;
     OSStatus result = cb->original.inputProc(cb->original.inputProcRefCon,flags,time,bus,n,a);
+    if (!result && atomic_load(&v->running))
+        atomic_fetch_add_explicit(&v->plays,1,memory_order_relaxed);
     if (!result && atomic_load(&v->running) && v->input.channels)
         voiceOutput(&v->chain,v->output,a,n,flags,atomic_load(&voiceHeadphones));
     return result;
@@ -274,6 +422,8 @@ static void voiceInstall(NSUserDefaults *prefs, NSBundle *guest) {
     voicePrefs=prefs;
     atomic_store(&voiceUnitMode,(unsigned)[prefs integerForKey:@"VoiceUnitMode"]);
     voiceSetInputDB(voiceLevel(@"VoiceInputDB",0));
+    voiceLifecycle=[NSObject new];
+    voiceRouteQueue=dispatch_queue_create("dev.amas.audio.route",DISPATCH_QUEUE_SERIAL);
     voicePropertyLock=[NSObject new];
     voicePreferences((unsigned)[prefs integerForKey:@"VoiceBypassMode"],
                      (unsigned)[prefs integerForKey:@"VoiceAGCMode"]);
@@ -281,7 +431,13 @@ static void voiceInstall(NSUserDefaults *prefs, NSBundle *guest) {
     lcInstallSession(prefs);
     voiceObserveWindows();
     [NSNotificationCenter.defaultCenter addObserverForName:AVAudioSessionRouteChangeNotification
-        object:nil queue:nil usingBlock:^(NSNotification *note){ voiceRoute(); }];
+        object:nil queue:nil usingBlock:^(NSNotification *note){ voiceRouteChanged(); }];
+    [NSNotificationCenter.defaultCenter addObserverForName:AVAudioSessionInterruptionNotification
+        object:nil queue:nil usingBlock:^(NSNotification *note){
+            BOOL began=[note.userInfo[AVAudioSessionInterruptionTypeKey] unsignedIntegerValue]==AVAudioSessionInterruptionTypeBegan;
+            atomic_store(&voiceInterrupted,began);
+            voiceRouteChanged();
+        }];
     // Install even when monitoring starts off, so it can be enabled mid-call.
     litehook_rebind_symbol(NULL, AudioComponentInstanceNew, voiceNew, voiceGuestImage);
     litehook_rebind_symbol(NULL, AudioComponentInstantiate, voiceInstantiate, voiceGuestImage);
@@ -291,5 +447,3 @@ static void voiceInstall(NSUserDefaults *prefs, NSBundle *guest) {
     litehook_rebind_symbol(NULL, AudioComponentInstanceDispose, voiceDispose, voiceGuestImage);
     litehook_rebind_symbol(NULL, AudioUnitRender, voiceCapture, voiceGuestImage);
 }
-
-#import "Lab.h"

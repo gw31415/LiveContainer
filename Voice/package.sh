@@ -7,7 +7,7 @@ xcodebuild -scheme LiveContainer -configuration Release -sdk iphoneos -arch arm6
     -derivedDataPath "$out/Derived" CODE_SIGNING_ALLOWED=NO IPHONEOS_DEPLOYMENT_TARGET=17.4 build
 app="$out/Derived/Build/Products/Release-iphoneos/LiveContainer.app"
 shared="$app/Frameworks/LiveContainerShared.framework/LiveContainerShared"
-for key in LCVoiceSupport LCVoiceLabController VoiceUnitMode VoiceInputDB VoiceMonitorDB VoicePitchOn; do
+for key in LCVoiceSupport VoiceHQDefaultsV1 VoiceUnitMode VoiceInputDB VoiceMonitorDB VoicePitchOn; do
     LC_ALL=C grep -aq "$key" "$shared"
 done
 LC_ALL=C grep -aq VoiceSettings "$app/Frameworks/LiveContainerSwiftUI.framework/LiveContainerSwiftUI"

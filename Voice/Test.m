@@ -1,5 +1,7 @@
 #include "Chain.h"
+#include "Route.h"
 #include <assert.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -50,6 +52,14 @@ static void start(VoiceChain *c, VoiceOptions options) {
 
 int main(void) {
     testProperties();
+    assert(!voiceNeedsRepair(true,false,false,false,2,6,8,12));
+    assert(voiceNeedsRepair(true,false,false,false,2,2,8,12));
+    assert(voiceNeedsRepair(true,false,false,false,0,0,8,8));
+    assert(voiceNeedsRepair(true,false,false,false,2,2,8,8));
+    assert(voiceNeedsRepair(true,false,false,true,2,6,8,12));
+    assert(voiceNeedsRepair(true,false,true,false,0,0,0,0));
+    assert(!voiceNeedsRepair(false,false,true,true,2,2,8,8));
+    assert(!voiceNeedsRepair(true,true,true,true,2,2,8,8));
     VoiceChain *c = calloc(1,sizeof(*c));
     VoiceFormat f = {1,4,false};
     float x[480], y[480];
@@ -208,6 +218,25 @@ int main(void) {
     printf("1920 -> 4 x 480: ordered=%d missing=%u\n",ordered,atomic_load(&voiceMissingFrames));
     fflush(stdout);
     assert(stereoOK && ordered && !voiceMissingFrames);
+    // Drop only samples captured before a device change, even across wrap.
+    atomic_store(&c->head,UINT_MAX-80);
+    atomic_store(&c->tail,UINT_MAX-80);
+    for (int i=0;i<480;i++) x[i]=.25f;
+    voiceInput(c,f,&a,240,true);
+    voiceFlushMonitor(c);
+    for (int i=0;i<480;i++) x[i]=.5f;
+    voiceInput(c,f,&a,240,true);
+    memset(y,0,sizeof(y));
+    voiceOutput(c,f,&b,240,NULL,true);
+    assert(y[0]==.5f && y[239]==.5f && c->head==c->tail);
+    for (int j=1;j<=3;j++) {
+        for (int i=0;i<240;i++) x[i]=j*.125f;
+        voiceInput(c,f,&a,240,true);
+    }
+    memset(y,0,sizeof(y));
+    voiceOutput(c,f,&b,240,NULL,true);
+    assert(y[0]==.375f && c->head==c->tail);
+    puts("Device boundary, counter wrap, 5ms stale queue trim OK");
     voiceDisposeChain(c);
     free(c);
     puts("Voice chain OK");

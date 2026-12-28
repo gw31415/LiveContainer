@@ -1,18 +1,9 @@
 import SwiftUI
 
-private struct VoiceLab: UIViewControllerRepresentable {
-    func makeUIViewController(context: Context) -> UIViewController {
-        guard let type = NSClassFromString("LCVoiceLabController") else { return UIViewController() }
-        let factory = type as AnyObject
-        return factory.perform(NSSelectorFromString("controller"))?.takeUnretainedValue() as? UIViewController ?? UIViewController()
-    }
-    func updateUIViewController(_ controller: UIViewController, context: Context) {}
-}
-
 struct VoiceSettings: View {
     @AppStorage("VoiceUnitMode") private var unitMode = 0
     @AppStorage("VoiceInputDB") private var inputDB = 0.0
-    @State private var lab = false
+    @AppStorage("VoiceHQDefaultsV1") private var hqConfigured = false
     @AppStorage("VoiceEnabled") private var enabled = false
     @AppStorage("VoiceGate") private var gate = false
     @AppStorage("VoiceReduce") private var reduce = false
@@ -62,7 +53,7 @@ struct VoiceSettings: View {
         } header: {
             Text("オーディオセッション")
         } footer: {
-            Text("高音質録音はiOS 26以降の対応機器でDefaultを使用します。入力遅延が増える場合があります。通話中は波形ボタンの「接続」で変更・確認できます。")
+            Text("対応機器では高音質録音を自動で要求します。手動でオフにした設定は保持します。入力遅延が増える場合があります。通話中は波形ボタンの「接続」で変更・確認できます。")
         }
     }
 
@@ -85,8 +76,6 @@ struct VoiceSettings: View {
                 Text("有効にしてゲストアプリを開き、画面端の波形ボタンをタップすると通話中も調整できます。48 kHzの対応アプリでのみ動作します。非対応のアプリでは元の声が送信されます。")
             }
             Section {
-                Button("録音比較・ノイズ測定") { lab = true }
-                    .sheet(isPresented: $lab) { VoiceLab() }
                 Picker("Audio Unit", selection: $unitMode) {
                     Text("アプリ設定").tag(0)
                     Text("RemoteIO").tag(1)
@@ -132,6 +121,15 @@ struct VoiceSettings: View {
             }
         }
         .navigationTitle("AudioRouter")
+        .onAppear {
+            if #available(iOS 26, *), !hqConfigured {
+                if sessionMode == 0 || sessionMode == 1 {
+                    sessionMode = 1
+                    bluetoothHQ = true
+                }
+                hqConfigured = true
+            }
+        }
     }
 
     private func level(_ title: String, _ value: Binding<Double>,

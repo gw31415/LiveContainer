@@ -129,7 +129,10 @@ static VoiceOptions voiceReadOptions(void) {
 }
 - (void)updateMeters {
     if (!_sessionPage.hidden && !(_ticks++%10)) {
-        _sessionDetails.text=lcSessionDetails();
+        OSStatus error=atomic_load(&voiceRepairError);
+        NSString *repair=error ? [NSString stringWithFormat:@"経路復帰エラー %d",(int)error] :
+            [NSString stringWithFormat:@"経路自動復帰 %u 回",atomic_load(&voiceRepairs)];
+        _sessionDetails.text=[NSString stringWithFormat:@"%@\n%@",lcSessionDetails(),repair];
         NSArray *names=@[@"—",@"RemoteIO",@"VPIO"];
         _unitInfo.text=[NSString stringWithFormat:@"AU 要求 %@  /  最終起動 %@",names[atomic_load(&voiceRequestedAU)],names[atomic_load(&voiceActiveAU)]];
     }
@@ -414,6 +417,8 @@ static VoiceOptions voiceReadOptions(void) {
     _monitorText.text=[NSString stringWithFormat:@"自分の声   %+.1f dB",_monitor.value];
 }
 - (void)changed:(UIControl *)sender {
+    if (sender==_loop && _loop.on && atomic_load(&voiceActiveAU)==1)
+        voicePreferShortIO();
     voicePublish((VoiceOptions){
         .gate=_gate.on,.reduce=_reduce.on,.monitor=_loop.on,
         .pitch=_shift.on ? _pitch.value : 0,

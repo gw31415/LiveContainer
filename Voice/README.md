@@ -80,17 +80,13 @@ xcrun clang -fobjc-arc -fblocks -framework Foundation Voice/SessionTest.m -o .bu
 .build/sessiontest
 ```
 
-### Comparing mic paths
+### Device changes and monitoring
 
-In AudioRouter settings open 録音比較・ノイズ測定. Record RemoteIO and
-VoiceProcessingIO separately. Use the same mic, keep quiet until 3 s and
-then repeat the same phrase. Background is RMS from 1–3 s, before PCM16
-quantization. Peak and RMS cover the whole take. Each take contains the AU
-output (including device processing) and the same frames after input trim
-and the configured voice chain, without monitor gain or Discord processing.
-Lab VPIO forces bypass off and honors the AGC preference. Check the reported
-route and HQ state for both takes. No normalization is applied. Clips live
-in memory until dismissal, with a temporary WAV created for sharing.
+On iOS 26+, the first launch enables the Bluetooth HQ request for Follow
+and Default modes. Later opt-outs and custom modes are preserved. The OS
+selects the actual route. RemoteIO requests a 5 ms buffer for monitored
+duplex audio when the current interval is longer. This cannot remove the
+input/output latency of a wireless device. See 接続 for negotiated values.
 
 Guest overrides apply to direct Apple I/O component creation calls in guest
 images. Restart the guest after changes. A failed replacement creation falls
@@ -98,3 +94,10 @@ back to the requested component. Framework-internal creation, incompatible
 guest property writes and OS routing can prevent the requested result.
 Check 接続 for the last requested and last successfully started input AU.
 診断 shows pre-trim and post-chain block RMS and hardware gain where writable.
+
+Route changes flush pre-switch monitor samples and check active guest I/O
+units after 650 ms. A changed client format, stopped unit or stalled stream
+can trigger a bounded restart. The check is canceled after a newer route,
+interruption or guest lifecycle event. Bluetooth HQ is retried on a newly
+selected compatible input without forcing a particular microphone. Audio
+routing, actual latency and recovery still require on-device verification.

@@ -58,6 +58,18 @@ static void swizzle(Class cls,SEL a,SEL b) {
 #import "Session.h"
 
 int main(void) { @autoreleasepool {
+    NSString *suite=NSUUID.UUID.UUIDString;
+    NSUserDefaults *prefs=[[NSUserDefaults alloc] initWithSuiteName:suite];
+    lcDefaultHQ(prefs);
+    assert([prefs integerForKey:@"VoiceSessionMode"]==1 && [prefs boolForKey:@"VoiceBluetoothHQ"]);
+    [prefs setBool:NO forKey:@"VoiceBluetoothHQ"];
+    lcDefaultHQ(prefs);
+    assert(![prefs boolForKey:@"VoiceBluetoothHQ"]);
+    [prefs removePersistentDomainForName:suite];
+    [prefs setInteger:LCMeasurement forKey:@"VoiceSessionMode"];
+    lcDefaultHQ(prefs);
+    assert([prefs integerForKey:@"VoiceSessionMode"]==LCMeasurement && ![prefs boolForKey:@"VoiceBluetoothHQ"]);
+    [prefs removePersistentDomainForName:suite];
     lcInstallSession(nil);
     LCTestSession *s=LCTestSession.sharedInstance;
     NSString *duplex=AVAudioSessionCategoryPlayAndRecord;
@@ -86,6 +98,14 @@ int main(void) { @autoreleasepool {
     s.rejectHQ=YES;
     assert([s setCategory:duplex mode:@"VoiceChat" routeSharingPolicy:0 options:1 error:nil]);
     assert(lcSessionError==17 && [s.mode isEqual:@"VoiceChat"] && s.categoryOptions==1);
+    s.rejectHQ=NO;
+    lcRetryHQ();
+    assert(!lcSessionError && [s.mode isEqual:@"Default"] && (s.categoryOptions & hq));
+    lcSelectMode(LCVoiceDefault,0,NO);
+    lcApplySession();
+    lcRetryHQ();
+    assert(!(s.categoryOptions & hq));
+    puts("HQ reconnect and user opt-out OK");
     puts("Session selectors, matching, HQ fallback, passthrough and restore OK");
     return 0;
 } }

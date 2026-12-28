@@ -72,7 +72,8 @@ typedef struct {
     float envelope, gain;
     bool failed;
     // One input producer and one playout consumer per duplex unit.
-    _Atomic unsigned head, tail, captureFrames;
+    _Atomic unsigned head, tail, captureFrames, discardThrough;
+    _Atomic bool discardPending;
     float samples[VoiceCapacity];
 } VoiceChain;
 
@@ -229,10 +230,18 @@ static void voiceInput(VoiceChain *c, VoiceFormat f, AudioBufferList *a, unsigne
     }
 }
 
+// Control thread marks the old route boundary. Only playback advances tail.
+static void voiceFlushMonitor(VoiceChain *c) {
+    atomic_store(&c->discardThrough,atomic_load(&c->head));
+    atomic_store(&c->discardPending,true);
+}
+
 static void voiceOutput(VoiceChain *c, VoiceFormat f, AudioBufferList *a, unsigned n,
                         AudioUnitRenderActionFlags *flags, bool listen) {
     if (!voiceValid(f,a,n)) return;
     VoiceOptions o=voiceSnapshot();
+    bool flush=atomic_exchange_explicit(&c->discardPending,false,memory_order_acquire);
+    unsigned boundary=flush ? atomic_load(&c->discardThrough) : 0;
     unsigned head = atomic_load_explicit(&c->head, memory_order_acquire);
     unsigned tail = atomic_load_explicit(&c->tail, memory_order_relaxed);
     if (!listen || (!o.monitor && c->monitor==0 && c->program==1)) {
@@ -240,6 +249,10 @@ static void voiceOutput(VoiceChain *c, VoiceFormat f, AudioBufferList *a, unsign
         c->program=1;
         atomic_store_explicit(&c->tail, head, memory_order_release);
         return;
+    }
+    if (flush && boundary-tail<=head-tail) {
+        tail=boundary;
+        atomic_store_explicit(&c->tail,tail,memory_order_release);
     }
     // Count missing monitor data even if the guest output buffer is silent.
     // One event per short playback request, including startup starvation.
@@ -251,7 +264,8 @@ static void voiceOutput(VoiceChain *c, VoiceFormat f, AudioBufferList *a, unsign
     // One capture burst may span multiple playback callbacks. Only trim
     // stale backlog beyond that burst, preserving the newest complete input.
     unsigned burst=atomic_load_explicit(&c->captureFrames,memory_order_relaxed);
-    unsigned slack=burst>1024 ? burst : 1024;
+    // Preserve one burst or 5 ms of jitter tolerance, whichever is larger.
+    unsigned slack=burst>240 ? burst : 240;
     if (available>n+slack) tail=head-(burst>n ? burst : n);
     bool silent = flags && (*flags & kAudioUnitRenderAction_OutputIsSilence);
     if (silent && tail == head && o.monitor) return;
