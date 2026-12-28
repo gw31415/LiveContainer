@@ -8,3 +8,5 @@
 #include "Global.xcconfig"
 
 PRODUCT_BUNDLE_IDENTIFIER = $(LIVECONTAINER_BUNDLE_IDENTIFIER)
+
+#include? "../.build/voice/Voice.xcconfig"

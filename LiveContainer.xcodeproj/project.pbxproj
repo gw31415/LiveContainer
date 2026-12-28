@@ -1590,6 +1590,7 @@
 				OTHER_LDFLAGS = (
 					"-e",
 					_LiveContainerMainC,
+					"$(inherited)",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = "$(PRODUCT_BUNDLE_IDENTIFIER)";
 				PRODUCT_NAME = LiveContainer;
@@ -1637,6 +1638,7 @@
 				OTHER_LDFLAGS = (
 					"-e",
 					_LiveContainerMainC,
+					"$(inherited)",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = "$(PRODUCT_BUNDLE_IDENTIFIER)";
 				PRODUCT_NAME = LiveContainer;
