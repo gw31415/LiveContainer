@@ -110,10 +110,12 @@ class SharedModel: ObservableObject {
     }
     
     func updateMultiLCStatus() {
-        if LCUtils.appUrlScheme()?.lowercased() != "livecontainer" {
-            multiLCStatus = 2
-        } else {
+        // AudioRouter uses its own URL scheme so it can coexist with the original app.
+        switch LCUtils.appUrlScheme()?.lowercased() {
+        case "livecontainer", "livecontaineraudio":
             multiLCStatus = 0
+        default:
+            multiLCStatus = 2
         }
     }
     
